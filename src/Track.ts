@@ -5,6 +5,7 @@
 import { createActor, fromPromise, assign } from 'xstate';
 import { getAudioContext, resumeAudioContext } from './utils/audioContext';
 import { acquireBuffer, hasBuffer, releaseBuffer } from './utils/bufferCache';
+import { findAlignment } from './utils/alignment';
 import { createTrackMachine } from './machines/track.machine';
 import { fetchDecodeMachine } from './machines/fetchDecode.machine';
 import type { TrackContext } from './machines/track.machine';
@@ -67,6 +68,15 @@ const PRELOAD_DELAY = 15;
  * two streams.
  */
 const CROSSOVER_FADE_SEC = 0.03;
+
+/** Seconds of the element's output matched against the buffer at the crossover. */
+const CROSSOVER_TAP_SEC = 0.4;
+/**
+ * How far (s) from audio.currentTime the element's audio is looked for in the
+ * buffer. Covers Safari's ~20 ms currentTime lag and the like, while keeping the
+ * search too narrow for repetitive material to match a different bar.
+ */
+const CROSSOVER_SEARCH_SEC = 0.25;
 
 let _autoKey = 0;
 
@@ -197,26 +207,20 @@ export class Track {
   } | null = null;
   private sourceNode: AudioBufferSourceNode | null = null;
   audioBuffer: AudioBuffer | null = null;
-  /** AudioContext.currentTime at the start of the current playback segment. */
   /**
-   * Offset (in seconds) between the decoded buffer's "offset 0" and the music's
-   * "offset 0". Some MP3 files include ID3v2 metadata, encoder priming samples,
-   * or container padding at the start; HTML5 audio elements skip past these
-   * natively (audio.currentTime=0 means music start), but `decodeAudioData` in
-   * some browsers includes them in the decoded buffer (buffer offset 0 = file
-   * start, music actually starts at offset _bufferStartPaddingSec).
-   *
-   * Without this shift, calling source.start(when, audio.currentTime) plays
-   * `audio.currentTime` seconds AHEAD of what HTML5 was just outputting,
-   * sounding like a backward skip at crossover. We compute this once both
-   * the buffer and audio.duration are known, and apply it as
-   *     source.start(when, trackTime + _bufferStartPaddingSec)
-   * everywhere we read from the buffer. User-facing time (currentTime/duration
-   * getters) continues to be reported in music-time, not buffer-time.
+   * Taps the element's output (MediaElementAudioSourceNode) while it plays,
+   * so the crossover can find where in the buffer it really is. See
+   * _measureHtml5Position.
    */
-  private _bufferStartPaddingSec = 0;
-  private _bufferAlignmentMeasured = false;
+  private _tapNode: AnalyserNode | null = null;
+  /**
+   * The element has seeked since it was loaded. In a VBR MP3 a seek lands
+   * where the Xing TOC estimate puts it while currentTime reports the
+   * requested time, so the crossover searches much wider for it.
+   */
+  private _html5Seeked = false;
 
+  /** AudioContext.currentTime at the start of the current playback segment. */
   private _waRefCtxTime = 0;
   /** Track position (seconds) at the start of the current playback segment. */
   private _waRefTrackTime = 0;
@@ -288,6 +292,10 @@ export class Track {
     const timingChanged = () => this.queueRef.onTimingChanged?.(this);
     this.audio.addEventListener('playing', timingChanged);
     this.audio.addEventListener('timeupdate', timingChanged);
+    // A seek to the very start is exact; anywhere else it is an estimate.
+    this.audio.addEventListener('seeking', () => {
+      this._html5Seeked = this.audio.currentTime > 0;
+    });
     this.audio.onended = () => {
       this.queueRef.onDebug(
         `audio.onended track=${this.key} machineState=${this._actor.getSnapshot().value} queueCurrent=${this.queueRef.currentKey}`
@@ -370,7 +378,6 @@ export class Track {
               this._pendingBuffer = null;
               if (!buf) return;
               this.audioBuffer = buf;
-              this._maybeComputeBufferAlignment();
             }),
           },
         }),
@@ -393,7 +400,6 @@ export class Track {
         startScheduledSourceNode: ({ context }: { context: TrackContext }) => {
           const when = context.scheduledStartContextTime;
           if (when === null || !this.ctx || !this.audioBuffer || !this.gainNode) return;
-          this._maybeComputeBufferAlignment();
           this._stopSourceNode();
           this.sourceNode = this.ctx.createBufferSource();
           this.sourceNode.buffer = this.audioBuffer;
@@ -405,7 +411,7 @@ export class Track {
           } else {
             this._resetFade();
           }
-          this.sourceNode.start(when, this._bufferStartPaddingSec + this.clipStart);
+          this.sourceNode.start(when, this.clipStart);
           const bufRemaining = this._bufferClipLength;
           const schedRate = this.sourceNode.playbackRate.value || 1;
           // Always stop: a clip ends before its file, so an unstopped source
@@ -414,7 +420,7 @@ export class Track {
           this._waRefCtxTime = when;
           this._waRefTrackTime = 0;
           this.queueRef.onDebug(
-            `startScheduledSourceNode track=${this.key} when=${when.toFixed(3)} ctxNow=${this.ctx.currentTime.toFixed(3)} delta=${(when - this.ctx.currentTime).toFixed(3)}s padding=${this._bufferStartPaddingSec.toFixed(3)}s`
+            `startScheduledSourceNode track=${this.key} when=${when.toFixed(3)} ctxNow=${this.ctx.currentTime.toFixed(3)} delta=${(when - this.ctx.currentTime).toFixed(3)}s`
           );
         },
         startProgressLoop: () => this.startProgressLoop(),
@@ -606,6 +612,7 @@ export class Track {
     this._releaseHtml5Element(); // stop any download the element still has going
     this._dropPendingDecode();
     this.audioBuffer = null;
+    this._disconnectTap();
     this.gainNode?.disconnect();
     this.gainNode = null;
     this._destroyed = true;
@@ -859,7 +866,7 @@ export class Track {
   /** Playable length of the clip within the decoded buffer (music time). */
   private get _bufferClipLength(): number {
     if (!this.audioBuffer) return 0;
-    const bufEnd = this.audioBuffer.duration - this._bufferStartPaddingSec;
+    const bufEnd = this.audioBuffer.duration;
     const end = this.clipEnd === null ? bufEnd : Math.min(this.clipEnd, bufEnd);
     return Math.max(0, end - this.clipStart);
   }
@@ -943,6 +950,7 @@ export class Track {
     // and any mute left on the element (a clip end, a gapless end).
     this._resetFade();
     this.cancelHtml5Mute();
+    this._connectTap();
     if (this.audio.preload !== 'auto') this.audio.preload = 'auto';
     this.audio.playbackRate = this.queueRef.playbackRate;
     const target = this.clipStart + seekTarget;
@@ -1006,6 +1014,8 @@ export class Track {
    */
   private _releaseHtml5Element(): void {
     this._primed = false;
+    this._html5Seeked = false;
+    this._disconnectTap();
     this.audio.pause();
     this._seekAbort.abort();
     this._seekAbort = new AbortController();
@@ -1054,19 +1064,22 @@ export class Track {
    * (AudioContext.currentTime), so scheduling is sample-accurate by
    * construction — no prediction involved.
    *
-   * Ordering: pause the HTML5 element FIRST, then start the source node at
-   * the captured offset. Pausing first ensures audio.currentTime is frozen
-   * before we read it as the Web Audio start offset, so there's no brief
-   * double-audio window at the crossover point.
+   * The source starts where the element's audio really is in the buffer
+   * (_measureHtml5Position), not where audio.currentTime says, and the two
+   * crossfade over CROSSOVER_FADE_SEC on the AudioContext clock. The element
+   * is paused once its side of the fade is silent.
    */
   private _crossoverHtml5ToWebAudio(wasPlaying: boolean, seekTarget: number): void {
     if (!this.ctx || !this.audioBuffer || !this.gainNode) return;
 
     const htmlTime = Math.max(0, this.audio.currentTime - this.clipStart);
-    const offset = isFinite(seekTarget) && seekTarget > htmlTime ? seekTarget : htmlTime;
+    // A seek the element hasn't caught up with yet: the user asked for a jump.
+    const pendingSeek = isFinite(seekTarget) && seekTarget > htmlTime;
+    const offset = pendingSeek ? seekTarget : htmlTime;
     this._crossoverComputedOffset = isFinite(offset) ? offset : 0;
 
     if (!wasPlaying) {
+      this._disconnectTap();
       this.audio.pause();
       this.queueRef.onDebug(
         `crossoverHtml5ToWebAudio track=${this.key} offset=${this._crossoverComputedOffset.toFixed(3)} wasPlaying=false`
@@ -1074,12 +1087,26 @@ export class Track {
       return;
     }
 
+    const measured = pendingSeek ? null : this._measureHtml5Position();
+    this._disconnectTap();
+    const rate = this.queueRef.playbackRate;
+    let startOffset = this._crossoverComputedOffset;
+    let startAt: number | undefined;
     // The element keeps playing through the start lead and the fade, and once
     // the machine is in webaudio nothing polls for the clip end. So a clip
-    // whose end falls inside that window must silence the element there.
-    const clipEndCtx = this._html5ClipEndContextTime();
+    // whose end falls inside that window must silence the element there:
+    // where its audio really reaches clipEnd, when that is measured.
+    let clipEndCtx = this._html5ClipEndContextTime();
+    if (measured) {
+      startOffset = Math.max(0, measured.fileTime - this.clipStart);
+      startAt = measured.at;
+      this._crossoverComputedOffset = startOffset;
+      if (this.clipEnd !== null) {
+        clipEndCtx = measured.at + Math.max(0, this.clipEnd - measured.fileTime) / (rate || 1);
+      }
+    }
     // Not a fresh start: a crossfade this track is in carries on over Web Audio.
-    const when = this._startSourceNode(this._crossoverComputedOffset, CROSSOVER_FADE_SEC, false);
+    const when = this._startSourceNode(startOffset, CROSSOVER_FADE_SEC, false, startAt);
 
     if (when !== null && this._html5GainNode) {
       const now = this.ctx.currentTime;
@@ -1120,7 +1147,7 @@ export class Track {
     }
 
     this.queueRef.onDebug(
-      `crossoverHtml5ToWebAudio track=${this.key} offset=${this._crossoverComputedOffset.toFixed(3)} wasPlaying=true fade=${CROSSOVER_FADE_SEC}s mediaSource=${!!this._html5GainNode} when=${when?.toFixed(3) ?? 'null'}`
+      `crossoverHtml5ToWebAudio track=${this.key} offset=${this._crossoverComputedOffset.toFixed(3)} wasPlaying=true fade=${CROSSOVER_FADE_SEC}s mediaSource=${!!this._html5GainNode} when=${when?.toFixed(3) ?? 'null'} aligned=${measured ? 'measured' : 'currentTime'}`
     );
   }
 
@@ -1131,27 +1158,110 @@ export class Track {
     return this.ctx.currentTime + Math.max(0, this.clipEnd - this.audio.currentTime) / rate;
   }
 
-  /**
-   * Reverted: alignment-based fixes (duration-delta and buffer-silence
-   * scanning) reduced the perceived skip on archive.org files but did not
-   * eliminate it, suggesting the residual gap isn't a buffer/timeline
-   * alignment problem at all. Leaving _bufferStartPaddingSec at 0 (no shift)
-   * until we have a confirmed root cause; the field and call sites are kept
-   * so we can re-introduce a fix without churning the source-start code.
-   */
-  private _maybeComputeBufferAlignment(): void {
-    if (!this.audioBuffer) return;
-    if (this._bufferAlignmentMeasured) return;
-    this._bufferStartPaddingSec = 0;
-    this._bufferAlignmentMeasured = true;
-    this.queueRef.onDebug(
-      `_maybeComputeBufferAlignment track=${this.key} bufferDur=${this.audioBuffer.duration.toFixed(3)}s html5Dur=${isNaN(this.audio.duration) ? 'NaN' : this.audio.duration.toFixed(3) + 's'} (alignment shift disabled — see comment)`
-    );
+  /** Start tapping the element's output for the crossover (see _measureHtml5Position). */
+  private _connectTap(): void {
+    if (this._tapNode || !this._mediaElementSource || !this.ctx) return;
+    try {
+      const tap = this.ctx.createAnalyser();
+      tap.fftSize = 32768; // the maximum: 0.68 s at 48 kHz
+      this._mediaElementSource.connect(tap);
+      this._tapNode = tap;
+    } catch {
+      this._tapNode = null;
+    }
   }
 
-  private _startSourceNode(offset: number, fadeInSec = 0, freshStart = true): number | null {
+  private _disconnectTap(): void {
+    if (!this._tapNode) return;
+    try {
+      this._mediaElementSource?.disconnect(this._tapNode);
+    } catch {
+      /* already disconnected */
+    }
+    this._tapNode = null;
+  }
+
+  /**
+   * Where the element's audio really is in the buffer: the file time it is
+   * playing at AudioContext time `at`, or null to go by audio.currentTime.
+   *
+   * audio.currentTime is not that position. Measured on archive.org VBR MP3s
+   * (LAME, 1105 samples of encoder delay), a source started at currentTime
+   * was off from the element's audio by:
+   *   - Chrome 158, from the start of the file: within ±3 ms.
+   *   - Safari 27.2, from the start: 15–25 ms behind (a repeat).
+   *   - Both, after a seek: up to 2.4 s either way. The element lands where
+   *     the Xing TOC estimate puts it, but reports the time it was asked for.
+   * So match the last CROSSOVER_TAP_SEC of the element's output, read off an
+   * AnalyserNode on the MediaElementAudioSourceNode, against the buffer. The
+   * analyser's newest sample is the one rendered at ctx.currentTime (measured
+   * within one 128-frame render quantum in Chrome and Safari).
+   *
+   * Not attempted (null) when the element is seeking, stalled, or at a playback rate
+   * other than 1 (the element time-stretches, keeping pitch, so its waveform
+   * no longer matches the buffer's). Rejected (null) when the capture is
+   * silent, the match is weak, or it is ambiguous (repetitive material); the
+   * crossover then goes by currentTime as before.
+   */
+  private _measureHtml5Position(): { fileTime: number; at: number } | null {
+    const ctx = this.ctx;
+    const tap = this._tapNode;
+    const buffer = this.audioBuffer;
+    if (!ctx || !tap || !buffer) return null;
+    // Seeking, or stalled to buffer (output silent, position frozen): the
+    // capture wouldn't show where it is playing.
+    const HAVE_FUTURE_DATA = 3;
+    if (this.audio.seeking || this.audio.paused || this.audio.readyState < HAVE_FUTURE_DATA) {
+      return null;
+    }
+    if (this.queueRef.playbackRate !== 1 || this.audio.playbackRate !== 1) return null;
+    const sr = buffer.sampleRate;
+    if (sr !== ctx.sampleRate) return null;
+
+    const data = new Float32Array(tap.fftSize);
+    const at = ctx.currentTime;
+    tap.getFloatTimeDomainData(data);
+    const reported = this.audio.currentTime;
+    const n = Math.min(data.length, Math.round(CROSSOVER_TAP_SEC * sr));
+    const capture = data.subarray(data.length - n);
+    // Where currentTime puts the capture's first sample.
+    const guess = reported * sr - n;
+
+    const t0 = performance.now();
+    let match = findAlignment(capture, buffer, guess, CROSSOVER_SEARCH_SEC * sr);
+    let radius = CROSSOVER_SEARCH_SEC;
+    if (typeof match === 'string' && match !== 'silent' && this._html5Seeked) {
+      // A seek can be off by a good part of one Xing TOC entry (1% of the file).
+      radius = Math.min(10, Math.max(2, buffer.duration * 0.01));
+      match = findAlignment(capture, buffer, guess, radius * sr);
+    }
+    const ms = (performance.now() - t0).toFixed(1);
+
+    if (typeof match === 'string') {
+      this.queueRef.onDebug(
+        `crossover align track=${this.key} fallback=${match} currentTime=${reported.toFixed(4)} search=±${radius.toFixed(2)}s cost=${ms}ms`
+      );
+      return null;
+    }
+    const fileTime = (match.index + n) / sr;
+    this.queueRef.onDebug(
+      `crossover align track=${this.key} currentTime=${reported.toFixed(4)} measured=${fileTime.toFixed(4)} diff=${((fileTime - reported) * 1000).toFixed(1)}ms peak=${match.peak.toFixed(3)} second=${match.secondRatio.toFixed(2)} search=±${radius.toFixed(2)}s cost=${ms}ms`
+    );
+    return { fileTime, at };
+  }
+
+  /**
+   * Start the source at clip time `offset`, which the track is at on the
+   * AudioContext clock at `offsetAt` (default: now). It starts a short lead
+   * from now, at the position the track has reached by then.
+   */
+  private _startSourceNode(
+    offset: number,
+    fadeInSec = 0,
+    freshStart = true,
+    offsetAt?: number
+  ): number | null {
     if (!this.ctx || !this.audioBuffer || !this.gainNode) return null;
-    this._maybeComputeBufferAlignment();
     this._stopSourceNode();
 
     const wasSuspended = this.ctx.state === 'suspended';
@@ -1169,11 +1279,15 @@ export class Track {
           0.02,
           2 * ((this.ctx as unknown as { baseLatency?: number }).baseLatency || 0) + 0.01
         );
-    const when = this.ctx.currentTime + lead;
+    const now = this.ctx.currentTime;
+    const when = now + lead;
 
     const rate = this.queueRef.playbackRate;
     const maxOffset = this._bufferClipLength;
-    const effectiveOffset = Math.min(offset + lead * rate, maxOffset);
+    const effectiveOffset = Math.max(
+      0,
+      Math.min(offset + (when - (offsetAt ?? now)) * rate, maxOffset)
+    );
 
     // A fresh start (play, seek, resume) ends any crossfade this track was in.
     if (freshStart) this._resetFade();
@@ -1190,7 +1304,7 @@ export class Track {
 
     this._waRefCtxTime = when;
     this._waRefTrackTime = effectiveOffset;
-    this.sourceNode.start(when, effectiveOffset + this._bufferStartPaddingSec + this.clipStart);
+    this.sourceNode.start(when, effectiveOffset + this.clipStart);
 
     // Always stop, even with nothing left (a seek to the clip end, or a start
     // within one lead of it): a clip ends before its file, and an unstopped

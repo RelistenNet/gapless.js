@@ -76,6 +76,22 @@ export class MockGainNode {
   disconnect: Mock = vi.fn();
 }
 
+/**
+ * Mock AnalyserNode: getFloatTimeDomainData copies the newest fftSize samples
+ * of `samples` (set by a test), zero-padded on the left; silence by default.
+ */
+export class MockAnalyserNode {
+  fftSize = 2048;
+  samples: Float32Array = new Float32Array(0);
+  connect: Mock = vi.fn();
+  disconnect: Mock = vi.fn();
+  getFloatTimeDomainData = vi.fn((out: Float32Array) => {
+    out.fill(0);
+    const src = this.samples.subarray(Math.max(0, this.samples.length - out.length));
+    out.set(src, out.length - src.length);
+  });
+}
+
 export class MockMediaElementAudioSourceNode {
   connect: Mock = vi.fn();
   disconnect: Mock = vi.fn();
@@ -86,8 +102,8 @@ export class MockMediaElementAudioSourceNode {
 // Mock AudioBuffer
 // ---------------------------------------------------------------------------
 export class MockAudioBuffer {
-  /** Optional: simulate `paddingSec` of silence at the start, then full-amplitude content. */
-  paddingSec = 0;
+  /** Optional per-channel sample data; without it every sample is 0.5. */
+  channels: Float32Array[] | null = null;
 
   constructor(
     public duration: number,
@@ -95,20 +111,20 @@ export class MockAudioBuffer {
     public sampleRate = 44100
   ) {}
 
-  get length(): number {
-    return Math.round(this.duration * this.sampleRate);
+  /** A buffer holding `data` (mono) at `sampleRate`. */
+  static from(data: Float32Array, sampleRate = 44100): MockAudioBuffer {
+    const b = new MockAudioBuffer(data.length / sampleRate, 1, sampleRate);
+    b.channels = [data];
+    return b;
   }
 
-  getChannelData = vi.fn((_channel: number) => {
-    const arr = new Float32Array(this.length);
-    const paddingSamples = Math.round(this.paddingSec * this.sampleRate);
-    // Samples [0..paddingSamples) stay 0 (silence). Subsequent samples fill
-    // with a non-zero value so the scan in _maybeComputeBufferAlignment
-    // detects the start of the music here.
-    for (let i = paddingSamples; i < arr.length; i++) {
-      arr[i] = 0.5;
-    }
-    return arr;
+  get length(): number {
+    return this.channels ? this.channels[0].length : Math.round(this.duration * this.sampleRate);
+  }
+
+  getChannelData = vi.fn((channel: number) => {
+    if (this.channels) return this.channels[channel];
+    return new Float32Array(this.length).fill(0.5);
   });
 }
 
@@ -121,10 +137,12 @@ export class MockAudioContext {
   }
   state: AudioContextState = 'running';
   baseLatency = 0;
+  sampleRate = 44100;
 
   createBufferSource = vi.fn(() => new MockAudioBufferSourceNode());
   createGain = vi.fn(() => new MockGainNode());
   createMediaElementSource = vi.fn((el: unknown) => new MockMediaElementAudioSourceNode(el));
+  createAnalyser = vi.fn(() => new MockAnalyserNode());
   resume = vi.fn(() => Promise.resolve());
   suspend = vi.fn(() => Promise.resolve());
   close = vi.fn(() => Promise.resolve());
@@ -149,6 +167,8 @@ export class MockAudioElement {
   currentTime = 0;
   duration = NaN;
   paused = true;
+  seeking = false;
+  playbackRate = 1;
   readyState = 0;
   loop = false;
   muted = false;
