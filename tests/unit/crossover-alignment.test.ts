@@ -10,6 +10,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { Track } from '../../src/Track';
 import type { TrackQueueRef } from '../../src/Track';
 import {
+  advanceTime,
   MockAudioBuffer,
   type MockAnalyserNode,
   type MockAudioBufferSourceNode,
@@ -51,6 +52,8 @@ interface Setup {
   pauseFirst?: boolean;
   /** Let the HTML5 clip-end check arm its mute (from currentTime) before the crossover. */
   armClipEndMute?: boolean;
+  /** Seconds that pass (context clock and element) while the tap is read and matched. */
+  searchTakes?: number;
   /** The element's readyState at the crossover (default 4, playing smoothly). */
   readyState?: number;
   seekTarget?: number;
@@ -84,6 +87,14 @@ function crossover(opts: Setup) {
   if (opts.seeked) (audio as any)._dispatchListeners('seeking');
   tap.samples = opts.tapSamples ?? FILE.subarray(0, Math.round(opts.actual * SR));
   if (opts.armClipEndMute) (t as any)._checkHtml5ClipEnd();
+  if (opts.searchTakes) {
+    const read = tap.getFloatTimeDomainData.getMockImplementation()!;
+    tap.getFloatTimeDomainData.mockImplementation((out: Float32Array) => {
+      read(out);
+      advanceTime(opts.searchTakes!);
+      audio.currentTime += opts.searchTakes!;
+    });
+  }
   if (opts.seekTarget !== undefined) t.seek(opts.seekTarget);
   if (opts.pauseFirst) t.pause();
 
@@ -223,6 +234,20 @@ describe('crossover alignment: falls back to currentTime', () => {
     const { start, tap } = crossover({ reported: 10, actual: 9.98, rate: 1.5 });
     expect(tap.getFloatTimeDomainData).not.toHaveBeenCalled();
     expect(start![1]).toBeCloseTo(10 + LEAD * 1.5, 6);
+  });
+
+  it('from where the element is after a rejected search, not before it', () => {
+    // The search takes 30 ms and is rejected; the element plays on meanwhile.
+    // Going by the pre-search read would repeat those 30 ms.
+    const { start } = crossover({
+      reported: 10,
+      actual: 10,
+      tapSamples: noise(SR, 777),
+      searchTakes: 0.03,
+    });
+    const [when, offset] = start!;
+    expect(when).toBeCloseTo(0.03 + LEAD, 9);
+    expect(offset).toBeCloseTo(10.03 + LEAD, 6);
   });
 
   it('when the element is stalled to buffer, without reading the tap', () => {

@@ -1097,6 +1097,13 @@ export class Track {
     // whose end falls inside that window must silence the element there:
     // where its audio really reaches clipEnd, when that is measured.
     let clipEndCtx = this._html5ClipEndContextTime();
+    if (!measured && !pendingSeek) {
+      // The element played on while the search ran (tens of ms if it was
+      // wide); going by the read from before it would repeat that much.
+      const now = this.audio.currentTime - this.clipStart;
+      if (isFinite(now)) startOffset = Math.max(0, now);
+      this._crossoverComputedOffset = startOffset;
+    }
     if (measured) {
       startOffset = Math.max(0, measured.fileTime - this.clipStart);
       startAt = measured.at;
