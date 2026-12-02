@@ -1103,6 +1103,10 @@ export class Track {
       this._crossoverComputedOffset = startOffset;
       if (this.clipEnd !== null) {
         clipEndCtx = measured.at + Math.max(0, this.clipEnd - measured.fileTime) / (rate || 1);
+        // A mute the clip-end check armed from currentTime may fall before the
+        // crossover ramp starts, which only clears events from there on: drop
+        // it, or the element goes silent early and snaps back at the ramp.
+        if (this._clipEndMuteAt !== null) this.cancelHtml5Mute();
       }
     }
     // Not a fresh start: a crossfade this track is in carries on over Web Audio.

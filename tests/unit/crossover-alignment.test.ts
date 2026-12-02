@@ -49,6 +49,8 @@ interface Setup {
   start?: number;
   end?: number;
   pauseFirst?: boolean;
+  /** Let the HTML5 clip-end check arm its mute (from currentTime) before the crossover. */
+  armClipEndMute?: boolean;
   /** The element's readyState at the crossover (default 4, playing smoothly). */
   readyState?: number;
   seekTarget?: number;
@@ -81,6 +83,7 @@ function crossover(opts: Setup) {
   audio.currentTime = opts.reported;
   if (opts.seeked) (audio as any)._dispatchListeners('seeking');
   tap.samples = opts.tapSamples ?? FILE.subarray(0, Math.round(opts.actual * SR));
+  if (opts.armClipEndMute) (t as any)._checkHtml5ClipEnd();
   if (opts.seekTarget !== undefined) t.seek(opts.seekTarget);
   if (opts.pauseFirst) t.pause();
 
@@ -132,6 +135,34 @@ describe('crossover alignment: measured', () => {
     const ramp = gain.linearRampToValueAtTime.mock.calls.at(-1) as [number, number];
     expect(ramp[0]).toBe(0);
     expect(ramp[1]).toBeCloseTo(0.03, 4); // not 0.01, where currentTime would put it
+  });
+
+  it('drops a clip-end mute armed from currentTime before re-aiming it at the measured end', () => {
+    // currentTime says the clip ends in 10 ms, so the clip-end check armed a
+    // mute there; the audio really ends in 30 ms. The old mute must not
+    // survive: it would silence the element 10 ms into the start lead.
+    const { t } = crossover({
+      reported: 19.99,
+      actual: 19.97,
+      start: 5,
+      end: 20,
+      armClipEndMute: true,
+    });
+    const gain = ((t as any)._html5GainNode as MockGainNode).gain;
+    const armed = gain.setValueAtTime.mock.calls.findIndex(
+      ([v, at]) => v === 0 && Math.abs((at as number) - 0.01) < 1e-9
+    );
+    expect(armed).toBeGreaterThanOrEqual(0);
+    const armedOrder = gain.setValueAtTime.mock.invocationCallOrder[armed];
+    // Cancelled from now (0), not just from where the crossover ramp starts.
+    const cleared = gain.cancelScheduledValues.mock.calls.some(
+      ([from], i) =>
+        (from as number) <= 0.01 &&
+        gain.cancelScheduledValues.mock.invocationCallOrder[i] > armedOrder
+    );
+    expect(cleared).toBe(true);
+    const ramp = gain.linearRampToValueAtTime.mock.calls.at(-1) as [number, number];
+    expect(ramp[1]).toBeCloseTo(0.03, 4);
   });
 
   it('lets go of the tap once crossed over', () => {
