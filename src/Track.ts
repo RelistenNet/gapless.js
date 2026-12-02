@@ -77,6 +77,12 @@ const CROSSOVER_TAP_SEC = 0.4;
  * search too narrow for repetitive material to match a different bar.
  */
 const CROSSOVER_SEARCH_SEC = 0.25;
+/**
+ * Slack (s) on how recently the tap's history became continuous: audio from
+ * before a seek or stall can still be in flight through the graph when the
+ * element's event fires.
+ */
+const CROSSOVER_TAP_FRESH_MARGIN_SEC = 0.05;
 
 let _autoKey = 0;
 
@@ -219,6 +225,12 @@ export class Track {
    * requested time, so the crossover searches much wider for it.
    */
   private _html5Seeked = false;
+  /**
+   * AudioContext time from which the tap holds one continuous stretch of the
+   * element's audio: when it was connected, a seek completed, or playback
+   * resumed after a stall. Anything older is from somewhere else.
+   */
+  private _tapFreshAt = 0;
 
   /** AudioContext.currentTime at the start of the current playback segment. */
   private _waRefCtxTime = 0;
@@ -296,6 +308,12 @@ export class Track {
     this.audio.addEventListener('seeking', () => {
       this._html5Seeked = this.audio.currentTime > 0;
     });
+    // After a seek or a stall the tap's history is from elsewhere, or gapped.
+    const tapRestarts = () => {
+      this._tapFreshAt = getAudioContext()?.currentTime ?? 0;
+    };
+    this.audio.addEventListener('seeked', tapRestarts);
+    this.audio.addEventListener('playing', tapRestarts);
     this.audio.onended = () => {
       this.queueRef.onDebug(
         `audio.onended track=${this.key} machineState=${this._actor.getSnapshot().value} queueCurrent=${this.queueRef.currentKey}`
@@ -1177,6 +1195,7 @@ export class Track {
       tap.fftSize = 32768; // the maximum: 0.68 s at 48 kHz
       this._mediaElementSource.connect(tap);
       this._tapNode = tap;
+      this._tapFreshAt = this.ctx.currentTime;
     } catch {
       this._tapNode = null;
     }
@@ -1208,7 +1227,9 @@ export class Track {
    * analyser's newest sample is the one rendered at ctx.currentTime (measured
    * within one 128-frame render quantum in Chrome and Safari).
    *
-   * Not attempted (null) when the element is seeking, stalled, or at a playback rate
+   * Not attempted (null) when the element is seeking or stalled, when less
+   * than a capture's worth of audio has arrived since a seek or stall (the
+   * tap still holds audio from before it), or at a playback rate
    * other than 1 (the element time-stretches, keeping pitch, so its waveform
    * no longer matches the buffer's). Rejected (null) when the capture is
    * silent, the match is weak, or it is ambiguous (repetitive material); the
@@ -1228,6 +1249,15 @@ export class Track {
     if (this.queueRef.playbackRate !== 1 || this.audio.playbackRate !== 1) return null;
     const sr = buffer.sampleRate;
     if (sr !== ctx.sampleRate) return null;
+
+    // Too little audio since a seek or stall: the capture would be mostly
+    // from before it, and could match there (undoing the seek).
+    if (ctx.currentTime - this._tapFreshAt < CROSSOVER_TAP_SEC + CROSSOVER_TAP_FRESH_MARGIN_SEC) {
+      this.queueRef.onDebug(
+        `crossover align track=${this.key} fallback=stale-tap fresh=${(ctx.currentTime - this._tapFreshAt).toFixed(3)}s`
+      );
+      return null;
+    }
 
     const data = new Float32Array(tap.fftSize);
     const at = ctx.currentTime;

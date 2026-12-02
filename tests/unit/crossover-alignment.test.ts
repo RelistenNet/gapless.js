@@ -21,6 +21,11 @@ import {
 const SR = 44100;
 /** The mock context's start lead: max(0.02, 2 × baseLatency + 0.01) with baseLatency 0. */
 const LEAD = 0.02;
+/**
+ * Context time of the crossover (unless a test seeks): the element has
+ * played this long since the tap was connected, so its history is fresh.
+ */
+const T0 = 1;
 
 function noise(length: number, seed = 1): Float32Array {
   let s = seed;
@@ -44,6 +49,10 @@ interface Setup {
   /** The buffer holds this instead of FILE. */
   bufferData?: Float32Array;
   seeked?: boolean;
+  /** Seconds between that seek completing and the crossover (default 1). */
+  sinceSeek?: number;
+  /** The element resumed after a stall this many seconds before the crossover. */
+  resumedAgo?: number;
   /** The element seeked, but to the very start of the file (an exact seek). */
   seekedToStart?: boolean;
   rate?: number;
@@ -79,12 +88,21 @@ function crossover(opts: Setup) {
   const audio = t.audio as unknown as MockAudioElement;
   audio.duration = 60;
   t.play();
+  advanceTime(T0);
   audio.readyState = opts.readyState ?? 4; // HAVE_ENOUGH_DATA: playing smoothly
   const tap = (t as any)._tapNode as MockAnalyserNode;
   expect(tap).toBeTruthy();
   if (opts.seekedToStart) (audio as any)._dispatchListeners('seeking');
   audio.currentTime = opts.reported;
-  if (opts.seeked) (audio as any)._dispatchListeners('seeking');
+  if (opts.seeked) {
+    (audio as any)._dispatchListeners('seeking');
+    (audio as any)._dispatchListeners('seeked');
+    advanceTime(opts.sinceSeek ?? 1);
+  }
+  if (opts.resumedAgo !== undefined) {
+    (audio as any)._dispatchListeners('playing');
+    advanceTime(opts.resumedAgo);
+  }
   tap.samples = opts.tapSamples ?? FILE.subarray(0, Math.round(opts.actual * SR));
   if (opts.armClipEndMute) (t as any)._checkHtml5ClipEnd();
   if (opts.searchTakes) {
@@ -114,7 +132,7 @@ describe('crossover alignment: measured', () => {
     const { t, start, debug } = crossover({ reported: 10, actual: 9.978 });
     expect(t.playbackType).toBe('WEBAUDIO');
     const [when, offset] = start!;
-    expect(when).toBeCloseTo(LEAD, 9);
+    expect(when).toBeCloseTo(T0 + LEAD, 9);
     // The element reaches actual + LEAD by `when`.
     expect(Math.abs(offset - (9.978 + LEAD))).toBeLessThan(2 / SR);
     const line = debug.find((m) => m.startsWith('crossover align'))!;
@@ -145,7 +163,7 @@ describe('crossover alignment: measured', () => {
     const gain = ((t as any)._html5GainNode as MockGainNode).gain;
     const ramp = gain.linearRampToValueAtTime.mock.calls.at(-1) as [number, number];
     expect(ramp[0]).toBe(0);
-    expect(ramp[1]).toBeCloseTo(0.03, 4); // not 0.01, where currentTime would put it
+    expect(ramp[1]).toBeCloseTo(T0 + 0.03, 4); // not T0 + 0.01, where currentTime would put it
   });
 
   it('drops a clip-end mute armed from currentTime before re-aiming it at the measured end', () => {
@@ -161,19 +179,19 @@ describe('crossover alignment: measured', () => {
     });
     const gain = ((t as any)._html5GainNode as MockGainNode).gain;
     const armed = gain.setValueAtTime.mock.calls.findIndex(
-      ([v, at]) => v === 0 && Math.abs((at as number) - 0.01) < 1e-9
+      ([v, at]) => v === 0 && Math.abs((at as number) - (T0 + 0.01)) < 1e-9
     );
     expect(armed).toBeGreaterThanOrEqual(0);
     const armedOrder = gain.setValueAtTime.mock.invocationCallOrder[armed];
     // Cancelled from now (0), not just from where the crossover ramp starts.
     const cleared = gain.cancelScheduledValues.mock.calls.some(
       ([from], i) =>
-        (from as number) <= 0.01 &&
+        (from as number) <= T0 + 0.01 &&
         gain.cancelScheduledValues.mock.invocationCallOrder[i] > armedOrder
     );
     expect(cleared).toBe(true);
     const ramp = gain.linearRampToValueAtTime.mock.calls.at(-1) as [number, number];
-    expect(ramp[1]).toBeCloseTo(0.03, 4);
+    expect(ramp[1]).toBeCloseTo(T0 + 0.03, 4);
   });
 
   it('lets go of the tap once crossed over', () => {
@@ -246,8 +264,28 @@ describe('crossover alignment: falls back to currentTime', () => {
       searchTakes: 0.03,
     });
     const [when, offset] = start!;
-    expect(when).toBeCloseTo(0.03 + LEAD, 9);
+    expect(when).toBeCloseTo(T0 + 0.03 + LEAD, 9);
     expect(offset).toBeCloseTo(10.03 + LEAD, 6);
+  });
+
+  it('just after a seek, while the tap still holds audio from before it', () => {
+    // The seek to 11 s finished 100 ms ago; the newest 0.4 s of the tap is
+    // mostly the old position (10 s). Matching it would undo the seek.
+    const { start, tap, debug } = crossover({
+      reported: 11,
+      actual: 10,
+      seeked: true,
+      sinceSeek: 0.1,
+    });
+    expect(tap.getFloatTimeDomainData).not.toHaveBeenCalled();
+    byCurrentTime(start, 11);
+    expect(debug.some((m) => m.includes('fallback=stale-tap'))).toBe(true);
+  });
+
+  it('just after the element resumed from a stall', () => {
+    const { start, tap } = crossover({ reported: 10, actual: 9.98, resumedAgo: 0.2 });
+    expect(tap.getFloatTimeDomainData).not.toHaveBeenCalled();
+    byCurrentTime(start, 10);
   });
 
   it('when the element is stalled to buffer, without reading the tap', () => {
