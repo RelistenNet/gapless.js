@@ -208,6 +208,11 @@ export class StreamTrack extends Track {
       this._q.onEndTimeChanged?.(this);
     } else if (pending) {
       this._playOnTakeOver = true;
+      // The queue cancels the streaming start (clearing _playOnTakeOver) and
+      // can't schedule this one until it has loaded: start loading it now,
+      // not when the current track ends.
+      if (at > 0) super.seek(at);
+      super.preload();
       this._q.onEndTimeChanged?.(this);
     } else {
       if (at > 0) super.seek(at);
@@ -220,6 +225,9 @@ export class StreamTrack extends Track {
   override play(): void {
     if (this._fallback) return super.play();
     this._playing = true;
+    // Every play, not only when the engine is made: a context suspended by
+    // the browser, or created before a user gesture, stays silent otherwise.
+    void resumeAudioContext();
     const engine = this._ensureEngine();
     if (!engine) {
       // No AudioContext: nothing streaming can do. Fall back.

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { Queue } from '../../src/Queue';
 import { StreamTrack } from '../../src/StreamTrack';
+import { Track } from '../../src/Track';
 import type { MockAudioElement } from '../setup';
 
 vi.mock('../../src/streaming/decoders', async (orig) => ({
@@ -144,6 +145,36 @@ describe("playbackMethod 'STREAMING'", () => {
     expect(t.streamingFellBack).toBe(false);
     expect(errors).toHaveLength(0);
     expect((t.audio as unknown as MockAudioElement).preload).not.toBe('auto');
+  });
+
+  it('resumes a suspended AudioContext when playing on an engine it already has', () => {
+    // A preloaded engine (made before a user gesture), or a context the
+    // browser suspended: play() must still resume the clock, or nothing sounds.
+    const { t } = playingOnFakeEngine();
+    (t as unknown as { _playing: boolean })._playing = false;
+    const ctx = (globalThis as any)._mockAudioContext;
+    ctx.state = 'suspended';
+    ctx.resume.mockClear();
+    t.play();
+    expect(ctx.resume).toHaveBeenCalled();
+  });
+
+  it('an incoming track that falls back before its handoff starts loading the HYBRID way', () => {
+    // Its streaming start is cancelled by the queue; if nothing loads the
+    // replacement now, it sits idle until the current track ends.
+    const { t } = playingOnFakeEngine();
+    const tt = t as unknown as {
+      _playing: boolean;
+      _scheduledStart: unknown;
+      _fallBack(e: unknown): void;
+    };
+    tt._playing = true;
+    tt._scheduledStart = 30; // scheduled to start at the current track's end
+    const preload = vi.spyOn(Track.prototype, 'preload');
+    tt._fallBack(new Error('decoder died'));
+    expect(t.streamingFellBack).toBe(true);
+    expect(preload).toHaveBeenCalled();
+    preload.mockRestore();
   });
 
   it('reports streaming state in TrackInfo', () => {
