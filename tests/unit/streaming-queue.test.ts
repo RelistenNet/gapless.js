@@ -77,6 +77,8 @@ describe("playbackMethod 'STREAMING'", () => {
       currentFileTime: 10,
       runStartFileTime: 0,
       source: { info: null },
+      stats: { decoder: null },
+      positionExact: true,
       prepare: vi.fn(() => new Promise<void>((r) => (finish = r))),
       play: vi.fn(),
       pause: vi.fn(),
@@ -130,6 +132,8 @@ describe("playbackMethod 'STREAMING'", () => {
       currentFileTime: null,
       runStartFileTime: null,
       source: { info: null },
+      stats: { decoder: null },
+      positionExact: true,
       prepare: vi.fn(() => new Promise<void>((_r, rej) => (fail = rej))),
       play: vi.fn(),
       pause: vi.fn(),
@@ -150,13 +154,14 @@ describe("playbackMethod 'STREAMING'", () => {
   it('resumes a suspended AudioContext when playing on an engine it already has', () => {
     // A preloaded engine (made before a user gesture), or a context the
     // browser suspended: play() must still resume the clock, or nothing sounds.
-    const { t } = playingOnFakeEngine();
+    const { q, t } = playingOnFakeEngine();
     (t as unknown as { _playing: boolean })._playing = false;
     const ctx = (globalThis as any)._mockAudioContext;
     ctx.state = 'suspended';
     ctx.resume.mockClear();
     t.play();
     expect(ctx.resume).toHaveBeenCalled();
+    q.destroy(); // stop the progress loop play() started
   });
 
   it('an incoming track that falls back before its handoff starts loading the HYBRID way', () => {
