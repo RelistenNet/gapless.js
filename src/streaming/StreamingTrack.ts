@@ -430,6 +430,13 @@ export class StreamingTrack {
     this.resume(r, at);
     if (wasStalled) this.cb.onStall(false);
     if (at === null || wasStalled) this.cb.onEndChanged();
+    // A start asked for before the run had buffered (the usual first play,
+    // a seek while playing) starts here, not from the prepared state that
+    // reports readiness: report it now, or the track never says LOADED.
+    if (!r.readyNotified) {
+      r.readyNotified = true;
+      this.cb.onReady();
+    }
   }
 
   pause(): void {

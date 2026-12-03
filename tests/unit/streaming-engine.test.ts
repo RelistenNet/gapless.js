@@ -351,6 +351,20 @@ describe('StreamingTrack', () => {
     await vi.waitFor(() => expect(made[0].close).toHaveBeenCalled());
   });
 
+  it('reports ready when a start was asked for before it had buffered', async () => {
+    // The usual first play() (and a seek while playing): the start is
+    // pending when the audio arrives, so it starts straight away; it must
+    // still say it is ready (the track's LOADED state hangs on it).
+    const file = mp3(1200);
+    serve(file);
+    const { c, t, events } = setup(file);
+    await t.prepare(0, null); // returns once the run exists, before it has audio
+    expect(events).not.toContain('ready');
+    t.play(null);
+    await vi.waitFor(() => expect(nodes(c).length).toBeGreaterThan(3));
+    expect(events.filter((e) => e === 'ready')).toHaveLength(1);
+  });
+
   it('reports a failed download as an error', async () => {
     const file = mp3(800);
     vi.stubGlobal(
