@@ -130,6 +130,7 @@ class Run {
    * further ahead holds only its preload until then); null once it may.
    */
   fullDownloadAt: number | null = null;
+  fullDownloadTimer: ReturnType<typeof setTimeout> | null = null;
   /** Context frame where output sample 0 plays; null until it is first started. */
   t0Frame: number | null = null;
   /** First raw sample played. */
@@ -423,8 +424,17 @@ export class StreamingTrack {
     // shortly before it: downloading it all now would take half the link
     // from the track that is playing. The pump lifts the limit in time.
     const startsIn = atFrame === null ? 0 : atFrame / this.rate - this.ctx.currentTime;
+    if (r.fullDownloadTimer !== null) clearTimeout(r.fullDownloadTimer);
+    r.fullDownloadTimer = null;
     if (startsIn > FULL_DOWNLOAD_BEFORE_SEC) {
-      r.fullDownloadAt = this.ctx.currentTime + startsIn - FULL_DOWNLOAD_BEFORE_SEC;
+      const wait = startsIn - FULL_DOWNLOAD_BEFORE_SEC;
+      r.fullDownloadAt = this.ctx.currentTime + wait;
+      // Its own timer, so the limit lifts even while the pump waits on the
+      // source (which, limited, would never wake it).
+      r.fullDownloadTimer = setTimeout(() => {
+        r.fullDownloadTimer = null;
+        this.liftDownloadLimitIfDue(r);
+      }, wait * 1000);
     } else {
       r.fullDownloadAt = null;
       this.source.allowUpTo(Infinity, this);
@@ -436,7 +446,9 @@ export class StreamingTrack {
 
   /** A scheduled start is near (see play()): let the whole file download now. */
   private liftDownloadLimitIfDue(r: Run): void {
-    if (r.fullDownloadAt === null || this.ctx.currentTime < r.fullDownloadAt) return;
+    if (r.cancelled || r.fullDownloadAt === null || this.ctx.currentTime < r.fullDownloadAt) {
+      return;
+    }
     r.fullDownloadAt = null;
     this.debug(`streaming: start is near: downloading the rest`);
     this.source.allowUpTo(Infinity, this);
@@ -540,6 +552,8 @@ export class StreamingTrack {
     const r = this.run;
     if (!r) return;
     r.cancelled = true;
+    if (r.fullDownloadTimer !== null) clearTimeout(r.fullDownloadTimer);
+    r.fullDownloadTimer = null;
     r.abort.abort();
     r.stream?.cancel();
     r.wake?.();
@@ -608,6 +622,9 @@ export class StreamingTrack {
     let eof = false;
     for (;;) {
       if (run.cancelled) return;
+      // First, before anything can wait on the source: a wake-up that comes
+      // late (a hidden tab) may skip the wait below altogether.
+      this.liftDownloadLimitIfDue(run);
       while (!run.cancelled && this.enoughAhead(run, dec)) {
         this.liftDownloadLimitIfDue(run);
         // Paused with enough buffered: stop holding the shared cache back

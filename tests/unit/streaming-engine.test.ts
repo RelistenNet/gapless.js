@@ -136,7 +136,13 @@ async function playOut(c: Ctx, until: () => boolean): Promise<void> {
 
 function setup(
   _file: Uint8Array,
-  o: { cacheBytes?: number; startSec?: number; rebufferSec?: number; source?: TrackSourceT } = {}
+  o: {
+    cacheBytes?: number;
+    startSec?: number;
+    rebufferSec?: number;
+    aheadSec?: number;
+    source?: TrackSourceT;
+  } = {}
 ) {
   const c = ctx();
   const events: string[] = [];
@@ -147,7 +153,7 @@ function setup(
     destination: {} as AudioNode,
     startSec: o.startSec ?? 1,
     rebufferSec: o.rebufferSec ?? 2,
-    aheadSec: 4,
+    aheadSec: o.aheadSec ?? 4,
     callbacks: {
       onEnded: () => events.push('ended'),
       onStall: (s) => events.push(`stall:${s}`),
@@ -401,6 +407,28 @@ describe('StreamingTrack', () => {
     expect(held).toBeLessThan(3000); // the preload (plus a range's overshoot), not the file
     // Within the window before its start: now it downloads the rest.
     advanceTime(startIn - 30);
+    await vi.waitFor(() => expect(src.index.count).toBeGreaterThan(held + 5000), { timeout: 3000 });
+  });
+
+  it('a late wake-up past the download deadline still lifts the limit (no stall)', async () => {
+    // A hidden tab's timers can run a minute late: the pump may first wake
+    // when the start is already closer than its buffered-ahead target, and
+    // must lift the download limit before it waits for frames, or it waits
+    // for frames that the limited download will never fetch.
+    const file = mp3(20000);
+    serve(file);
+    // An ahead target longer than what the preload downloaded (as with a
+    // high-bitrate file), so the pump can't refill it from the preload.
+    const { c, t, src } = setup(file, { aheadSec: 60 });
+    await t.prepare(0, null, { exact: true });
+    const rate = 44100;
+    const startIn = 300;
+    t.play(
+      Math.round((c as unknown as { currentTime: number }).currentTime * rate) + startIn * rate
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    const held = src.index.count;
+    advanceTime(startIn - 10); // straight to 10 s before the start: no wake on the way
     await vi.waitFor(() => expect(src.index.count).toBeGreaterThan(held + 5000), { timeout: 3000 });
   });
 
