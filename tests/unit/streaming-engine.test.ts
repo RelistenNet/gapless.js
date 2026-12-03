@@ -365,6 +365,23 @@ describe('StreamingTrack', () => {
     expect(events.filter((e) => e === 'ready')).toHaveLength(1);
   });
 
+  it('a clip ending exactly at the file end keeps all of its audio', async () => {
+    // keepTo == the playable end: the run reaches EOF, which drops the end
+    // padding; it must not also have been cut at keepTo already.
+    const file = mp3(400);
+    serve(file);
+    const playable = 400 * 1152 - 1105 - 471;
+    const { c, t, events } = setup(file);
+    await t.prepare(0, playable / 44100, { exact: true });
+    t.play(null);
+    await playOut(c, () => events.includes('ended'));
+    expect(events).toContain('ended');
+    const total = nodes(c)
+      .filter((n) => n.start.mock.calls.length)
+      .reduce((a, n) => a + (n.buffer as unknown as { length: number }).length, 0);
+    expect(total).toBe(playable);
+  });
+
   it('reports a failed download as an error', async () => {
     const file = mp3(800);
     vi.stubGlobal(

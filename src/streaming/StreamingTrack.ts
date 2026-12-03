@@ -736,7 +736,16 @@ export class StreamingTrack {
     run.rawSeen += len;
     // Feed from the grid-aligned feedFrom, and a little past a clip end so
     // the resampler's last outputs see real input (emitOut cuts at the end).
-    const [a, b] = keepSlice(pcm.rawStart, len, run.feedFrom, run.keepTo + 64);
+    // Only a clip ending inside the file: one that reaches its end is
+    // trimmed once, by finishInput, from the real end (cutting here too
+    // would take the end padding off twice, and real audio with it).
+    const clipInside = run.keepTo + run.timeShift < rawEnd(this.info);
+    const [a, b] = keepSlice(
+      pcm.rawStart,
+      len,
+      run.feedFrom,
+      clipInside ? run.keepTo + 64 : Infinity
+    );
     if (b > a) {
       const kept = run.tail.push(pcm.channels.map((c) => c.subarray(a, b)));
       if (kept[0].length) this.emitOut(run, run.resampler.push(kept));
