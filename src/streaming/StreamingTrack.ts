@@ -30,7 +30,6 @@ import {
   chunkWhen,
   nextChunkLength,
   planStart,
-  expectedOutput,
   rawAt,
   rawEnd,
   DEFAULT_CHUNK_POLICY,
@@ -146,6 +145,17 @@ class Run {
   outTotal: number | null = null;
   /** Output samples expected, from the frame count (exact runs). */
   expectedOut: number | null = null;
+  /**
+   * Resampler grid: input is fed from feedFrom (≤ keepFrom, chosen so the
+   * output lands on the same context-rate grid as a play from the file's
+   * start), the first dropOut outputs are dropped, and at most outLimit are
+   * kept (a clip end). Clips of one file then join on whole samples.
+   */
+  feedFrom = 0;
+  dropOut = 0;
+  outLimit: number | null = null;
+  /** Resampler outputs seen so far (before dropOut/outLimit). */
+  resOut = 0;
   resampler: StreamResampler;
   /** Paused/prepared/stalled: the output position to continue from. */
   pausedAt: number | null = 0;
@@ -300,15 +310,41 @@ export class StreamingTrack {
   get endTime(): number | null {
     const r = this.run;
     if (!r || r.t0Frame === null || r.pausedAt !== null || r.ended) return null;
-    const total = r.outTotal ?? r.expectedOut ?? this.estimatedOut(r);
+    const total = r.outTotal ?? r.expectedOut ?? this.expected(r);
     if (total === null) return null;
     return (r.t0Frame + total) / this.rate;
   }
 
-  private estimatedOut(r: Run): number | null {
-    const i = this.source.info;
-    if (!i) return null;
-    return expectedOutput(i, r.keepFrom, r.keepTo, this.rate);
+  /** Resampling ratio L/M (output/input), reduced. */
+  private ratio(): { L: number; M: number } {
+    const a = this.info.sampleRate;
+    const b = this.rate;
+    let x = a;
+    let y = b;
+    while (y) [x, y] = [y, x % y];
+    return { L: b / x, M: a / x };
+  }
+
+  /** Set the run's resampler grid (see Run.feedFrom) from keepFrom/keepTo. */
+  private align(r: Run): void {
+    const info = this.info;
+    const { L, M } = this.ratio();
+    const s = info.startTrim;
+    r.feedFrom = s + Math.floor((r.keepFrom - s) / M) * M;
+    r.dropOut = Math.ceil(((r.keepFrom - r.feedFrom) * L) / M);
+    const clip = isFinite(r.keepTo) && r.keepTo + r.timeShift < rawEnd(info);
+    r.outLimit = clip ? Math.ceil(((r.keepTo - r.feedFrom) * L) / M) - r.dropOut : null;
+  }
+
+  /** Output samples the run will produce, from the frame count (null if unknown). */
+  private expected(r: Run): number | null {
+    const info = this.source.info;
+    if (!info) return null;
+    if (r.outLimit !== null) return r.outLimit;
+    const end = rawEnd(info) - r.timeShift;
+    if (!isFinite(end)) return null;
+    const { L, M } = this.ratio();
+    return Math.max(0, Math.ceil(((end - r.feedFrom) * L) / M) - r.dropOut);
   }
 
   // ---- Runs --------------------------------------------------------------------
@@ -318,14 +354,20 @@ export class StreamingTrack {
    * null for the file end), paused until play(). Begins downloading and
    * decoding; onReady fires once it could start at once.
    */
-  async prepare(fileTime: number, endFileTime: number | null): Promise<void> {
+  async prepare(
+    fileTime: number,
+    endFileTime: number | null,
+    opts: { exact?: boolean } = {}
+  ): Promise<void> {
     const info = await this.source.open();
     if (this.destroyed) return;
     this.stopRun();
+    // exact: wait for the download rather than estimate from the TOC (a
+    // preloading track: it has time, and its join must be exact).
     const plan = planStart(info, fileTime, {
       count: this.source.index.count,
       downloadedTo: this.source.downloadedTo,
-      complete: this.source.complete,
+      complete: this.source.complete || !!opts.exact,
     });
     const keepTo = endFileTime === null ? Infinity : rawAt(info, endFileTime);
     const resampler = new StreamResampler(info.sampleRate, this.rate, info.channels);
@@ -334,12 +376,16 @@ export class StreamingTrack {
         ? new Run(plan.keepFrom, keepTo, true, plan.frame, 'cache', resampler, info.endTrim)
         : new Run(plan.keepFrom, keepTo, false, -1, 'stream', resampler, info.endTrim);
     if (plan.mode === 'estimate') run.streamFrom = plan.byte;
-    run.expectedOut = run.exact ? expectedOutput(info, run.keepFrom, keepTo, this.rate) : null;
+    this.align(run);
+    run.expectedOut = run.exact ? this.expected(run) : null;
     this.run = run;
     // A track that is only preloading downloads just its start for now.
     const spf = info.samplesPerFrame;
     const need = Math.ceil(((this.rebufferSec + 3) * info.sampleRate) / spf);
-    this.source.allowUpTo(plan.mode === 'cache' ? plan.frame + need : this.source.index.count);
+    this.source.allowUpTo(
+      plan.mode === 'cache' ? plan.frame + need : this.source.index.count,
+      this
+    );
     void this.pump(run).catch((e: unknown) => this.fail(run, e));
   }
 
@@ -351,7 +397,7 @@ export class StreamingTrack {
   play(atFrame: number | null = null): void {
     const r = this.run;
     if (!r) return;
-    this.source.allowUpTo(Infinity);
+    this.source.allowUpTo(Infinity, this);
     if (r.pausedAt === null) return;
     r.startAt = atFrame;
     this.maybeStart(r);
@@ -494,8 +540,9 @@ export class StreamingTrack {
     dec.onError = (e) => this.fail(run, e);
     const spf = info.samplesPerFrame;
     // A clip that ends inside the file: decode just past its end, then stop.
-    const clipInside = run.keepTo < rawEnd(info);
-    const lastFrame = clipInside ? Math.ceil(run.keepTo / spf) + 1 : Infinity;
+    // (keepTo can move: correctLanding re-aims it.)
+    const clipInside = () => run.keepTo + run.timeShift < rawEnd(info);
+    const lastFrameOf = () => (clipInside() ? Math.ceil(run.keepTo / spf) + 1 : Infinity);
     let splitter: FrameSplitter | null = null;
     let lastYield = performance.now();
     let eof = false;
@@ -509,6 +556,9 @@ export class StreamingTrack {
         run.wake = null;
       }
       if (run.cancelled) return;
+      if (run.landing) this.correctLanding(run);
+      const lastFrame = lastFrameOf();
+      eof = false;
       const frames: IndexedFrame[] = [];
       if (run.mode === 'cache') {
         const i = run.nextFrame;
@@ -534,7 +584,7 @@ export class StreamingTrack {
               frames.push({ offset: idx.at(k), data, index: k });
             }
             run.nextFrame += frames.length;
-            this.source.setReadFrame(run.nextFrame);
+            this.source.setReadFrame(run.nextFrame, this);
           }
         }
       } else {
@@ -559,6 +609,7 @@ export class StreamingTrack {
             const est = estimateLanding(info, f.offset);
             run.nextFrame = est.frame;
             run.keepFrom = est.keepFrom;
+            this.align(run);
             run.landing = { byte: f.offset, frame: est.frame };
             this.debug(`streaming: estimated landing frame ${est.frame} at byte ${f.offset}`);
           }
@@ -574,10 +625,21 @@ export class StreamingTrack {
         lastYield = performance.now();
         if (run.cancelled) return;
       }
+      if (eof && run.landing && clipInside()) {
+        // A clip end reached in estimated frame numbers: before ending, wait
+        // (while there is audio in hand) for the download to show where we
+        // really are; the end may move and need more frames.
+        while (run.landing && !run.cancelled && this.secondsAhead(run) > 2 && !this.source.error) {
+          await new Promise((r) => setTimeout(r, 250));
+          this.correctLanding(run);
+        }
+        if (run.cancelled) return;
+        if (!run.landing && run.nextFrame <= lastFrameOf()) continue;
+      }
       if (eof) {
         await dec.flush();
         if (run.cancelled) return;
-        this.finishInput(run, dec, clipInside);
+        this.finishInput(run, dec, clipInside());
         return;
       }
     }
@@ -589,8 +651,8 @@ export class StreamingTrack {
     // At a clip end keepSlice already cut; at the file end drop the padding
     // (and whatever the decoder adds past the end).
     const last = run.tail.finish(clipInside ? 0 : run.endTrim + dec.tailExtra);
-    if (last[0]?.length) this.appendOut(run, run.resampler.push(last));
-    this.appendOut(run, run.resampler.push(this.emptyPlanes(), true));
+    if (last[0]?.length) this.emitOut(run, run.resampler.push(last));
+    this.emitOut(run, run.resampler.push(this.emptyPlanes(), true));
     this.stats.mainThreadMs += performance.now() - t0;
     run.outTotal = run.outCut + run.pendingLen;
     if (run.expectedOut !== null && run.expectedOut !== run.outTotal) {
@@ -622,16 +684,24 @@ export class StreamingTrack {
     return ahead >= this.aheadSec;
   }
 
+  /** Seconds of audio decoded beyond the playhead (Infinity while not started). */
+  private secondsAhead(run: Run): number {
+    if (run.t0Frame === null || run.pausedAt !== null) return Infinity;
+    return (run.t0Frame + run.outCut + run.pendingLen) / this.rate - this.ctx.currentTime;
+  }
+
   private onPcm(run: Run, pcm: DecodedPcm): void {
     if (run.cancelled) return;
     this.stats.decoderMs = this.decoderMsDone + (this.decoder?.busyMs ?? 0);
     const t0 = performance.now();
     const len = pcm.channels[0].length;
     run.rawSeen += len;
-    const [a, b] = keepSlice(pcm.rawStart, len, run.keepFrom, run.keepTo);
+    // Feed from the grid-aligned feedFrom, and a little past a clip end so
+    // the resampler's last outputs see real input (emitOut cuts at the end).
+    const [a, b] = keepSlice(pcm.rawStart, len, run.feedFrom, run.keepTo + 64);
     if (b > a) {
       const kept = run.tail.push(pcm.channels.map((c) => c.subarray(a, b)));
-      if (kept[0].length) this.appendOut(run, run.resampler.push(kept));
+      if (kept[0].length) this.emitOut(run, run.resampler.push(kept));
     }
     this.stats.mainThreadMs += performance.now() - t0;
     this.cutChunks(run);
@@ -643,6 +713,18 @@ export class StreamingTrack {
         this.cb.onReady();
       }
     }
+  }
+
+  /** Resampler output → pending, minus the dropOut lead-in and past outLimit. */
+  private emitOut(run: Run, planes: Float32Array[]): void {
+    const n = planes[0]?.length ?? 0;
+    const pos = run.resOut;
+    run.resOut += n;
+    const a = Math.min(n, Math.max(0, run.dropOut - pos));
+    const b =
+      run.outLimit === null ? n : Math.max(a, Math.min(n, run.dropOut + run.outLimit - pos));
+    if (b > a)
+      this.appendOut(run, a === 0 && b === n ? planes : planes.map((p) => p.subarray(a, b)));
   }
 
   private appendOut(run: Run, planes: Float32Array[]): void {
@@ -782,12 +864,11 @@ export class StreamingTrack {
     const info = this.info;
     r.timeShift = (idx - landing.frame) * info.samplesPerFrame;
     r.exact = true;
-    r.expectedOut = expectedOutput(
-      info,
-      r.keepFrom + r.timeShift,
-      r.keepTo + r.timeShift,
-      this.rate
-    );
+    // A clip end was taken in the estimated frame numbering: move it to where
+    // that time really is, so the clip (and the join after it) ends exactly.
+    if (isFinite(r.keepTo) && !r.inputDone) r.keepTo -= r.timeShift;
+    this.align(r);
+    r.expectedOut = this.expected(r);
     this.debug(`streaming: landing corrected by ${(r.timeShift / info.sampleRate).toFixed(3)} s`);
     queueMicrotask(() => this.cb.onEndChanged());
   }
@@ -795,6 +876,7 @@ export class StreamingTrack {
   destroy(): void {
     this.destroyed = true;
     this.stopRun();
+    this.source.release(this);
     if (this.decoder) this.decoderMsDone += this.decoder.busyMs;
     this.decoder?.close();
     this.decoder = null;

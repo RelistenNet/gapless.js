@@ -130,16 +130,18 @@ for (const r of lines) {
   let x;
   try { x = loadRec(r.rec); } catch { continue; }
   const sr = r.sr;
-  const res = { browser: r.browser, test: r.test, net: r.net, idx: r.indexWholeFile, mode: r.mode, file: r.file, rep: r.rep, dur: Math.round(r.recLen / r.sr) };
-  if (r.test === 'play' || r.test === 'gapless') {
+  const res = { browser: r.browser, test: r.test, net: r.net, ctxRate: r.ctxRate, crossfade: r.crossfade, idx: r.indexWholeFile, mode: r.mode, file: r.file, rep: r.rep, dur: Math.round(r.recLen / r.sr) };
+  if (r.test === 'play' || r.test === 'gapless' || r.test === 'clips') {
     const y = ref(r.file);
     // Onset: where in the recording does the reference's first audible sample land?
     const thr = 1e-3;
     let oy = 0; while (Math.abs(y[oy]) < thr) oy++;
     let ox = 0; while (ox < x.length && Math.abs(x[ox]) < thr) ox++;
     const p0 = ox + Math.round(0.3 * sr);
-    const g = robustLag(x, p0, y, oy - ox - sr, oy - ox + sr, sr);
-    res.ttfsMs = +((-g.lag / sr) * 1000).toFixed(1); // ref sample 0 sits at rec index -lag
+    const c0 = r.test === 'clips' ? 100 * sr : 0; // content start in the reference
+    const guess = (r.test === 'clips' ? c0 : oy) - ox;
+    const g = robustLag(x, p0, y, guess - sr, guess + sr, sr);
+    res.ttfsMs = +(((c0 - g.lag) / sr) * 1000).toFixed(1); // the content start sits at rec index c0 - lag
     res.onsetPeak = +g.peak.toFixed(3);
     const tr = track(x, y, p0, x.length - 4096, g.lag);
     const js = jumps(tr);
@@ -171,9 +173,9 @@ for (const r of lines) {
       res.seamResidMax = +Math.max(...sv).toExponential(2);
       res.seamsAboveBaseP99 = sv.filter((v) => v > res.residBaseP99).length;
     }
-    if (r.test === 'gapless') {
-      // Lag just before vs just after the A→B join (content sample 20 s at 44.1 kHz = 960000 at 48 kHz).
-      const jr = 960000 - g.lag;
+    if (r.test === 'gapless' || r.test === 'clips') {
+      // Lag just before vs just after the join (content 20 s for splitA→B, 110 s for the clips).
+      const jr = (r.test === 'gapless' ? 20 : 110) * sr - g.lag;
       const before = bestLag(x, jr - 4096 - 200, y, g.lag - 2400, g.lag + 2400, 4096);
       const after = bestLag(x, jr + 200, y, g.lag - 2400, g.lag + 2400, 4096);
       res.joinErrSamples = after.lag - before.lag; // + = gap, - = overlap

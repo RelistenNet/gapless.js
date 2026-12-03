@@ -1,5 +1,5 @@
 <!doctype html><meta charset="utf-8"><title>decodeAudioData chunk behaviour</title>
-<button id="go" style="font-size:24px">Run</button><pre id="log"></pre>
+<h1 style="font:600 18px system-ui">gapless.js measurement: decodeAudioData on frame-cut chunks</h1><p style="font:14px system-ui;max-width:900px;background:#f3f4f6;padding:8px">Feeds decodeAudioData 100-frame pieces of an MP3 cut on frame boundaries, with 0-8 frames of overlap, and checks where each piece lands against ffmpeg and how much of its start is wrong. Tests whether a zero-dependency fallback could work. No sound is played. The runner clicks Run; results go to the measurement server.</p><button id="go" style="font-size:24px">Run</button><pre id="log"></pre>
 <script type="module">
 // Can decodeAudioData decode MP3 in chunks (cut on frame boundaries, with K
 // frames of overlap thrown away) and line up sample-exactly? Decode chunks

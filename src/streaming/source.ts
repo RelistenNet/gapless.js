@@ -95,8 +95,19 @@ export class TrackSource {
   cachedBytes = 0;
   /** Frames before this have been evicted from the cache (still indexed). */
   evictedBefore = 0;
-  /** Download at most up to this frame for now (a preloading track needs only its start). */
-  private limitFrame = Infinity;
+  /**
+   * Per reader (tracks can share a source: clips of one file): how far each
+   * lets the download go, and where each is reading. The download goes as far
+   * as the furthest allows; eviction keeps what the earliest reader needs.
+   */
+  private limits = new Map<object, number>();
+  private reads = new Map<object, number>();
+  private get limitFrame(): number {
+    return this.limits.size ? Math.max(...this.limits.values()) : Infinity;
+  }
+  private get readFrame(): number {
+    return this.reads.size ? Math.min(...this.reads.values()) : 0;
+  }
   private readonly cap: number;
   private readonly debug: (msg: string) => void;
   private readonly retryDelays: number[] | undefined;
@@ -108,8 +119,6 @@ export class TrackSource {
   private head: Uint8Array | null = null;
   private downloading = false;
   private waiters: (() => void)[] = [];
-  /** The frame playback is reading: eviction keeps everything from here on. */
-  private readFrame = 0;
   private destroyed = false;
 
   constructor(o: TrackSourceOptions) {
@@ -216,16 +225,26 @@ export class TrackSource {
     };
   }
 
-  /** Let the download go up to `frame` for now (Infinity: the whole file), and start it if needed. */
-  allowUpTo(frame: number): void {
-    this.limitFrame = frame;
+  /**
+   * Let the download go up to `frame` for `reader` (Infinity: the whole file;
+   * a preloading track needs only its start), and start it if needed.
+   */
+  allowUpTo(frame: number, reader: object = this): void {
+    this.limits.set(reader, frame);
     this.wakeDownload();
     if (!this.downloading && !this.complete && !this.error && this.info) void this.download();
   }
 
-  /** Playback has got to `frame`: older frames may be evicted when the cache is full. */
-  setReadFrame(frame: number): void {
-    this.readFrame = frame;
+  /** `reader` has got to `frame`: older frames may be evicted when the cache is full. */
+  setReadFrame(frame: number, reader: object = this): void {
+    this.reads.set(reader, frame);
+    this.wakeDownload();
+  }
+
+  /** `reader` is done with this source. */
+  release(reader: object): void {
+    this.limits.delete(reader);
+    this.reads.delete(reader);
     this.wakeDownload();
   }
 
@@ -333,5 +352,43 @@ export class TrackSource {
     this.cachedBytes = 0;
     this.wakeDownload();
     this.notify();
+  }
+}
+
+// ---- Sharing ----------------------------------------------------------------
+
+const _shared = new Map<string, { source: TrackSource; refs: Set<object> }>();
+
+/**
+ * The source for `url`, shared by every holder (clips of one recording play
+ * from one download and one cache). Release it with releaseSource.
+ */
+export function acquireSource(
+  url: string,
+  holder: object,
+  opts: Omit<TrackSourceOptions, 'url'>
+): TrackSource {
+  let e = _shared.get(url);
+  if (!e || e.source.error) {
+    e = { source: new TrackSource({ ...opts, url }), refs: new Set() };
+    _shared.set(url, e);
+  }
+  e.refs.add(holder);
+  return e.source;
+}
+
+/** Let go of a shared source; the last holder out destroys it. */
+export function releaseSource(source: TrackSource, holder: object): void {
+  source.release(holder);
+  const e = _shared.get(source.url);
+  if (!e || e.source !== source) {
+    // Not (or no longer) registered: this holder owned it alone.
+    source.destroy();
+    return;
+  }
+  e.refs.delete(holder);
+  if (e.refs.size === 0) {
+    _shared.delete(source.url);
+    source.destroy();
   }
 }

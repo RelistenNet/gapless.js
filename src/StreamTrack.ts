@@ -18,7 +18,8 @@ import type { TrackQueueRef } from './Track';
 import { getAudioContext, resumeAudioContext } from './utils/audioContext';
 import { StreamingTrack } from './streaming/StreamingTrack';
 import type { DecoderChoice } from './streaming/StreamingTrack';
-import { TrackSource, StreamingUnsupportedError } from './streaming/source';
+import { acquireSource, releaseSource, StreamingUnsupportedError } from './streaming/source';
+import type { TrackSource } from './streaming/source';
 import type { PlaybackType, TrackInfo, WebAudioLoadingState } from './types';
 
 /** How many seconds before the end the queue is asked to schedule the next transition. */
@@ -79,8 +80,7 @@ export class StreamTrack extends Track {
     const ctx = this.ctx;
     if (!ctx) return null;
     const out = this._sourceOutput;
-    this._source = new TrackSource({
-      url: this.sourceUrl,
+    this._source = acquireSource(this.sourceUrl, this, {
       cacheBytes: this._streamOpts.cacheBytes,
       onDebug: (m) => this._q.onDebug(`[${this.key}] ${m}`),
     });
@@ -107,6 +107,10 @@ export class StreamTrack extends Track {
     return this._engine;
   }
 
+  private _dropSource(): void {
+    if (this._source) releaseSource(this._source, this);
+  }
+
   /** Start a run at the current position (paused until play). */
   private _prepare(): Promise<void> {
     const engine = this._ensureEngine();
@@ -115,7 +119,9 @@ export class StreamTrack extends Track {
     this._ready = false;
     this._loading = 'LOADING';
     const at = this.clipStart + this._seek;
-    return engine.prepare(at, this.clipEnd).then(
+    // Not about to play (preloading): wait for the download rather than
+    // estimate a clip start from the TOC, so the join into it is exact.
+    return engine.prepare(at, this.clipEnd, { exact: !this._playing }).then(
       () => {
         if (gen !== this._gen || this._fallback) return;
         if (!engine.source.info?.xing?.encoderDelay && engine.source.info) {
@@ -152,7 +158,7 @@ export class StreamTrack extends Track {
     const at = this.currentTime;
     this._fallback = true;
     this._engine?.destroy();
-    this._source?.destroy();
+    this._dropSource();
     this._engine = null;
     this._source = null;
     this._stopLoop();
@@ -241,7 +247,7 @@ export class StreamTrack extends Track {
     this._q.onDebug(`unload() streaming track=${this.key}`);
     this._gen++;
     this._engine?.destroy();
-    this._source.destroy();
+    this._dropSource();
     this._engine = null;
     this._source = null;
     this._ready = false;
@@ -277,7 +283,7 @@ export class StreamTrack extends Track {
     this._gen++;
     this._stopLoop();
     this._engine?.destroy();
-    this._source?.destroy();
+    this._dropSource();
     this._engine = null;
     this._source = null;
     super.destroy();

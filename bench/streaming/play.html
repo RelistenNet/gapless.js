@@ -1,5 +1,19 @@
-<!doctype html><meta charset="utf-8"><title>streaming vs current</title>
-<button id="go" style="font-size:24px">Run</button><pre id="log"></pre>
+<!doctype html><meta charset="utf-8"><title>gapless.js: streaming vs current</title>
+<style>
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 16px; max-width: 980px; }
+  h1 { font-size: 18px; margin: 0 0 6px; }
+  #what { background: #f3f4f6; padding: 8px 10px; border-radius: 6px; }
+  #now { font-size: 16px; margin: 10px 0; padding: 8px 10px; border-left: 4px solid #2563eb; background: #eff6ff; }
+  #live { font-family: ui-monospace, monospace; white-space: pre; }
+  #log { font-size: 11px; color: #555; max-height: 240px; overflow: auto; }
+  .mode { font-weight: 600; }
+</style>
+<h1>gapless.js measurement: STREAMING vs the current HYBRID path</h1>
+<div id="what"></div>
+<div id="now">Waiting for the first click (the runner clicks <b>Run</b> once per trial; each play needs a user gesture).</div>
+<div id="live"></div>
+<button id="go" style="font-size:20px">Run</button>
+<details><summary>Raw log</summary><pre id="log"></pre></details>
 <script type="module">
 // Plays real files through either the streaming prototype or the current
 // library (Queue: HTML5 → crossover → Web Audio), records the final mix with
@@ -12,13 +26,44 @@ const test = P.get('test') ?? 'play';
 const net = P.get('net') ?? 'fast';
 const netQ = net === 'slow' ? `kbps=${P.get('kbps') ?? 1500}&lat=${P.get('lat') ?? 40}` : '';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const MODE_LABEL = {
+  'stream-webcodecs': 'STREAMING, WebCodecs AudioDecoder',
+  'stream-wasm': 'STREAMING, mpg123 WASM decoder (in a worker)',
+  current: 'current HYBRID path (<audio> element, then Web Audio once fully decoded)',
+};
+const TEST_TEXT = {
+  play: 'Plays each file from the start and records the final mix. Measures time to first sound (click to audible output), and checks every chunk join of the streaming path against an ffmpeg decode for jumps and clicks.',
+  seek: 'Plays, then seeks to a fixed position after 4 s. Measures how long until the new position is audible and how far from the requested time it actually lands, and how wrong the reported currentTime is.',
+  clips: 'Plays two clips of t02 back to back as queue entries: [100 s, 110 s) then [110 s, 120 s). They should play as the file does: any gap, overlap or wrong start shows as a jump (with crossfade set, a fade at the join instead).',
+  gapless: 'Plays two tracks that were one recording cut in two (splitA → splitB). A perfect gapless join plays them back as the original: any gap or overlap at the join shows as a jump.',
+  pair: 'Seeks near the end of t02 and lets it run into betty02 (two different archive.org MP3s). Measures the gap or overlap at the join, after LAME delay/padding trimming.',
+};
+const whatEl = document.getElementById('what');
+const nowEl = document.getElementById('now');
+const liveEl = document.getElementById('live');
+whatEl.innerHTML = `<b>Test: ${test}</b> — ${TEST_TEXT[test] ?? ''}<br>Network: <b>${net === 'slow' ? `throttled to ${P.get('kbps') ?? 1500} kbit/s + ${P.get('lat') ?? 40} ms per request` : 'local, unthrottled'}</b>. Nothing to do here: the runner drives the page; results go to the measurement server.`;
+let livePlayer = null, liveMode = '';
+setInterval(() => {
+  const p = livePlayer;
+  if (!p) return;
+  const x = p.extra();
+  const s = x.stats;
+  liveEl.textContent = `position ${p.currentTime.toFixed(2)} s, track ${p.index}` +
+    (s ? `\ndecoder ${s.decoder ?? '…'}, ${s.chunks} chunks scheduled, decoded audio held ${(s.heldBytes / 1e6).toFixed(1)} MB, downloaded ${(s.fetch.bytes / 1e6).toFixed(1)} MB in ${s.fetch.requests} requests` : '') +
+    (x.buffering ? `\nran out of audio ${x.buffering}× (buffering)` : '') +
+    (x.fellBack ? '\nFELL BACK to HYBRID' : '') +
+    (x.playbackType ? `\nplaying via ${x.playbackType}` : '') +
+    `\ndecoded audio held: ${(x.decodedBytesHeld / 1e6).toFixed(1)} MB`;
+}, 250);
+const setNow = (html) => (nowEl.innerHTML = html);
 
 // Route everything sent to the destination through a tap we record.
 const RealCtx = window.AudioContext;
 let ctx, rec;
 class TapCtx extends RealCtx {
   constructor(...a) {
-    super(...a);
+    // ?ctxRate=44100: run the context at the files' rate (no resampling on the main thread).
+    super(P.get('ctxRate') ? { sampleRate: +P.get('ctxRate') } : a[0]);
     ctx = this;
     const real = super.destination;
     this._tap = new GainNode(this);
@@ -54,12 +99,16 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) sawHi
 try { new PerformanceObserver((l) => { for (const e of l.getEntries()) { longTaskMs += e.duration; longTasks++; } }).observe({ entryTypes: ['longtask'] }); } catch {}
 
 const Gapless = await import('/gapless.bundle.mjs');
-const Streaming = await import('/streaming.bundle.mjs');
 
 /** Make a player with a common interface for either implementation. */
+/** Queue entries: plain URLs, or { url, start, end } clips. */
+const asTracks = (urls) => urls.filter((u) => typeof u === 'string');
+function addClips(q, urls) { for (const u of urls) if (typeof u !== 'string') q.addTrack(u.url, { start: u.start, end: u.end }); }
+const xfade = +(P.get('crossfade') ?? 0);
 function makePlayer(mode, urls, events) {
   if (mode === 'current') {
-    const q = new Gapless.Queue({ tracks: urls, onDebug: (m) => events.push([ctx.currentTime, m]) });
+    const q = new Gapless.Queue({ tracks: asTracks(urls), crossfade: xfade, onDebug: (m) => events.push([ctx.currentTime, m]) });
+    addClips(q, urls);
     return {
       play: () => q.play(), seek: (t) => q.seek(t), pause: () => q.pause(),
       get currentTime() { return q.currentTrack?.currentTime ?? 0; },
@@ -74,17 +123,29 @@ function makePlayer(mode, urls, events) {
   }
   const decoder = mode.replace('stream-', '');
   const chunks = [];
-  const p = new Streaming.StreamingPlayer({
-    tracks: urls, ctx, decoder, indexWholeFile: P.get('index') !== '0',
+  let maxHeld = 0, buffering = 0;
+  const q = new Gapless.Queue({
+    tracks: asTracks(urls), playbackMethod: 'STREAMING', crossfade: xfade,
+    streaming: { decoder, onChunkScheduled: (f, n) => chunks.push([f, n]) },
     onDebug: (m) => events.push([ctx.currentTime, m]),
-    onChunkScheduled: (f, n) => chunks.push([f, n]),
+    onBuffering: (b) => { if (b) buffering++; events.push([ctx.currentTime, 'BUFFERING ' + b]); },
   });
+  addClips(q, urls);
+  // Sum the stats of every track (the queue keeps them all).
+  const stats = () => {
+    const all = (q._tracks ?? []).map((t) => t.streamingStats).filter(Boolean);
+    const sum = (k) => all.reduce((a, s) => a + (s[k] ?? 0), 0);
+    const s = { decoder: all[0]?.decoder, chunks: sum('chunks'), stalls: sum('stalls'), heldBytes: sum('heldBytes'), maxHeldBytes: Math.max(0, ...all.map((x) => x.maxHeldBytes)), mainThreadMs: sum('mainThreadMs'), decoderMs: sum('decoderMs'), producedSec: sum('producedSec'), fetch: { bytes: sum('fetchBytes'), requests: sum('requests'), retries: sum('retries') }, cachedBytes: sum('cachedBytes'), underruns: sum('stalls') };
+    maxHeld = Math.max(maxHeld, s.heldBytes);
+    return s;
+  };
+  const timer = setInterval(stats, 500);
   return {
-    play: () => p.play(), seek: (t) => p.seek(t), pause: () => p.pause(),
-    get currentTime() { return p.currentTime; },
-    get index() { return p.currentIndex; },
-    extra() { const s = p.stats(); return { stats: s, decodedBytesHeld: s.heldBytes, maxDecodedBytesHeld: s.maxHeldBytes, chunks, exact: p.currentTrack?.positionExact }; },
-    destroy: () => p.destroy(),
+    play: () => q.play(), seek: (t) => q.seek(t), pause: () => q.pause(),
+    get currentTime() { return q.currentTrack?.currentTime ?? 0; },
+    get index() { return q.currentTrackIndex; },
+    extra() { const s = stats(); return { stats: s, decodedBytesHeld: s.heldBytes, maxDecodedBytesHeld: Math.max(maxHeld, s.maxHeldBytes), chunks, buffering, exact: q.currentTrack?.streaming?.positionExact, fellBack: (q._tracks ?? []).some((t) => t.streamingFellBack) }; },
+    destroy: () => { clearInterval(timer); q.destroy(); },
   };
 }
 
@@ -105,18 +166,23 @@ async function trial(mode, file, rep) {
   let urls = [`/media/${file}.mp3${q}`];
   if (test === 'gapless') urls = [`/media/splitA.mp3${q}`, `/media/splitB.mp3${q}`];
   if (test === 'pair') urls = [`/media/t02.mp3${q}`, `/media/betty02.mp3${q}`];
+  // Two clips of one file back to back: [100, 110) then [110, 120) should play as the file does.
+  if (test === 'clips') urls = [{ url: `/media/t02.mp3${q}`, start: 100, end: 110 }, { url: `/media/t02.mp3${q}`, start: 110, end: 120 }];
   longTaskMs = 0; longTasks = 0; sawHidden = document.hidden;
   const clickFrame = Math.round(ctx.currentTime * sr);
   const clickPerf = performance.now();
   const player = makePlayer(mode, urls, events);
+  livePlayer = player; liveMode = mode;
+  setNow(`Trial ${plan.length ? __planLength - plan.length - 1 : __planLength - 1} of ${__planLength - 1}: <span class=mode>${MODE_LABEL[mode]}</span>, file <b>${file}</b> — playing and recording${test === 'play' ? ` ${dur} s` : ''}…`);
   player.play();
-  const meta = { kind: 'play', test, net, indexWholeFile: P.get('index') !== '0', browser: B, mode, file: test === 'gapless' ? 'splitAB' : test === 'pair' ? 'pair' : file, rep, sr, clickFrame };
+  const meta = { kind: 'play', test, net, crossfade: xfade, ctxRate: ctx.sampleRate, indexWholeFile: P.get('index') !== '0', browser: B, mode, file: test === 'gapless' ? 'splitAB' : test === 'pair' ? 'pair' : test === 'clips' ? 't02' : file, rep, sr, clickFrame };
   let recFrom = clickFrame, recLen = Math.round(dur * sr);
   if (test === 'seek') {
     await sleep(4000);
     const T = seekTargets[rep % seekTargets.length];
     meta.seekTo = T;
     meta.seekFrame = Math.round(ctx.currentTime * sr);
+    setNow(nowEl.innerHTML.replace(/ — .*/, '') + ` — seeking to <b>${T} s</b>, listening for where it lands…`);
     player.seek(T);
     await sleep(5000);
     meta.reported = { frame: Math.round(ctx.currentTime * sr), time: player.currentTime, exact: player.extra().exact };
@@ -125,17 +191,20 @@ async function trial(mode, file, rep) {
     await sleep(3000);
     meta.seekTo = 533.13 - 6;
     meta.seekFrame = Math.round(ctx.currentTime * sr);
+    setNow(nowEl.innerHTML.replace(/ — .*/, '') + ` — seeking to 6 s before the end of t02, recording the join into betty02…`);
     player.seek(meta.seekTo);
     recFrom = meta.seekFrame; recLen = 14 * sr;
   }
   await waitFrames(recFrom + recLen);
+  setNow(nowEl.innerHTML.replace(/ — .*/, '') + ' — done, uploading the recording for analysis');
+  livePlayer = null;
   meta.extra = player.extra();
   meta.visibility = document.visibilityState;
   meta.sawHidden = sawHidden;
   meta.index = player.index;
   meta.longTaskMs = Math.round(longTaskMs); meta.longTasks = longTasks;
   meta.wallMs = Math.round(performance.now() - clickPerf);
-  meta.events = events.filter(([, m]) => /crossover|underrun|estimated|next track|skipping|schedul|failed|error|first pcm|flushed/i.test(m)).slice(0, 40).map(([t, m]) => [+(t * sr).toFixed(0), m.slice(0, 200)]);
+  meta.events = events.filter(([, m]) => /crossover|underrun|estimated|next track|skipping|schedul|failed|error|first pcm|flushed|corrected|end time|expected|stalled|late|BUFFERING/i.test(m)).slice(0, 80).map(([t, m]) => [+(t * sr).toFixed(0), m.slice(0, 200)]);
   meta.recFrom = recFrom; meta.recLen = recLen;
   meta.quantumSkips = skips.filter(([at]) => at >= recFrom && at < recFrom + recLen);
   player.destroy();

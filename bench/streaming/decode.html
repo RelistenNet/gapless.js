@@ -1,5 +1,5 @@
 <!doctype html><meta charset="utf-8"><title>decoder conformance</title>
-<button id="go" style="font-size:24px">Run</button><pre id="log"></pre>
+<h1 style="font:600 18px system-ui">gapless.js measurement: decoder conformance</h1><p style="font:14px system-ui;max-width:900px;background:#f3f4f6;padding:8px">Decodes each whole file frame by frame through each streaming decoder (WebCodecs, mpg123 WASM), applies the gapless trim from the LAME tag, and compares every sample position with ffmpeg's decode. Reports sample count, alignment and largest difference. No sound is played. The runner clicks Run; results go to the measurement server.</p><button id="go" style="font-size:24px">Run</button><pre id="log"></pre>
 <script type="module">
 // Decode whole files frame by frame through each streaming decoder, apply the
 // gapless trim, and compare against ffmpeg's (gapless-trimmed) decode.

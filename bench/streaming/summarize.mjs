@@ -3,7 +3,7 @@ import fs from 'node:fs';
 const rows = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const groups = new Map();
 for (const r of rows) {
-  const k = [r.browser, r.test, r.net, r.dur >= 100 ? 'long' : '', r.mode, r.test === 'seek' && r.mode !== 'current' ? `idx=${r.idx}` : ''].filter(Boolean).join(' ');
+  const k = [r.browser, r.test, r.net, r.ctxRate && r.ctxRate !== 48000 ? `ctx${r.ctxRate}` : '', r.crossfade ? `xfade${r.crossfade}` : '', r.dur >= 100 ? 'long' : '', r.mode, r.test === 'seek' && r.mode !== 'current' ? `idx=${r.idx}` : ''].filter(Boolean).join(' ');
   if (!groups.has(k)) groups.set(k, []);
   groups.get(k).push(r);
 }
@@ -13,7 +13,7 @@ for (const [k, g] of [...groups].sort()) {
   const f = (name) => g.map((r) => r[name]);
   const o = { n: g.length };
   if (g[0].ttfsMs !== undefined) o.ttfsMs = rng(f('ttfsMs'));
-  if (g[0].test === 'play' || g[0].test === 'gapless') {
+  if (g[0].test === 'play' || g[0].test === 'gapless' || g[0].test === 'clips') {
     o.lagJumps = g.map((r) => r.lagJumps.map((j) => `${j.samples}@${j.atSec}`).join('|') || '0').join(',');
     o.seams = g.map((r) => r.seams ?? '-').join(',');
     o.seamResidMax = rng(f('seamResidMax'));
@@ -21,7 +21,7 @@ for (const [k, g] of [...groups].sort()) {
     o.clicks = g.map((r) => `${r.clicks}${r.clicksAtSeams ? `(${r.clicksAtSeams} at seams)` : ''}${r.crossoverSec !== undefined ? `[xo ${r.crossoverSec}s]` : ''}`).join(',');
     o.clickSecs = g.map((r) => r.clickSecs.join('/')).join(',');
   }
-  if (g[0].test === 'gapless') o.joinErrSamples = g.map((r) => r.joinErrSamples).join(',');
+  if (g[0].test === 'gapless' || g[0].test === 'clips') o.joinErrSamples = g.map((r) => r.joinErrSamples).join(',');
   if (g[0].test === 'seek') {
     o.latencyMs = rng(f('latencyMs'));
     o.landingErrMs = g.map((r) => r.landingErrMs).join(',');
