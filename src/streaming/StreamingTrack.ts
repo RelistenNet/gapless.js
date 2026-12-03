@@ -1,117 +1,95 @@
 // ---------------------------------------------------------------------------
-// StreamingTrack — one MP3 played straight onto the AudioContext clock,
-// without an <audio> element and without decoding the whole file first.
+// StreamingTrack — plays one MP3 straight onto the AudioContext clock, with
+// no <audio> element and without decoding the whole file first.
 //
-//   Range requests → frame splitter → stateful decoder (WebCodecs / WASM)
+//   TrackSource (one sequential download: frame index + compressed cache)
+//     → stateful decoder (WebCodecs / mpg123 WASM in a worker)
 //     → gapless trim (LAME delay/padding) → resampler (file → context rate)
 //     → AudioBuffers of ~1 s, each an AudioBufferSourceNode started at a whole
 //       context frame right where the previous one ends.
 //
 // A "run" is one continuous stretch of playback from a start, seek or resume
-// point. Its output sample n plays at context frame t0Frame + n.
+// point; its output sample n plays at context frame t0Frame + n. A run starts
+// paused ("prepared") and plays once rebufferSec of audio is decoded. If the
+// audio runs out (network slower than playback), the run stalls: it stops at
+// the end of what it had, reports it, and resumes once rebufferSec is
+// decoded again. Nothing is ever started late against the old timeline.
 // ---------------------------------------------------------------------------
 
-import {
-  FrameSplitter,
-  findFrameSync,
-  id3v2Size,
-  parseStreamStart,
-  MP3_DECODER_DELAY,
-} from './mp3';
+import { FrameSplitter } from './mp3';
 import type { StreamInfo } from './mp3';
 import { RangeStream } from './RangeStream';
 import type { FetchStats } from './RangeStream';
-import { createDecoder, webCodecsSupportsMp3 } from './decoders';
+import { createDecoder, webCodecsSupportsMp3Cached } from './decoders';
 import type { DecoderKind, FrameDecoder, DecodedPcm, IndexedFrame } from './decoders';
 import { StreamResampler } from './resampler';
 import {
   keepSlice,
   TailHoldback,
-  planSeek,
   estimateLanding,
   chunkWhen,
   nextChunkLength,
+  planStart,
+  expectedOutput,
+  rawAt,
+  rawEnd,
   DEFAULT_CHUNK_POLICY,
 } from './timeline';
 import type { ChunkPolicy } from './timeline';
+import { MP3_DECODER_DELAY } from './mp3';
+import type { TrackSource } from './source';
 
 export type DecoderChoice = DecoderKind | 'auto';
 
+export interface StreamingCallbacks {
+  /** The last sample played. */
+  onEnded(): void;
+  /** Playback stopped because audio ran out (true), or resumed (false). */
+  onStall(stalled: boolean): void;
+  /** endFrame moved (a stall, a correction, the true end becoming known). */
+  onEndChanged(): void;
+  /** A prepared run has enough decoded to start at once. */
+  onReady(): void;
+  /** Playback can't go on (download failed after retries, decoder died). */
+  onError(e: Error): void;
+}
+
 export interface StreamingTrackOptions {
-  url: string;
+  source: TrackSource;
   ctx: AudioContext;
   destination: AudioNode;
+  callbacks: StreamingCallbacks;
   decoder?: DecoderChoice;
+  /** WASM decoding in a worker (default true). */
+  wasmWorker?: boolean;
   /** Seconds of decoded audio to keep scheduled ahead of the playhead. */
   aheadSec?: number;
+  /** Seconds decoded before a run first starts (default 1). */
+  startSec?: number;
+  /** Seconds decoded before playback resumes after running out (default 2.5). */
+  rebufferSec?: number;
   chunkPolicy?: ChunkPolicy;
   /** Seconds between scheduling a run's first chunk and it playing. */
   leadSec?: number;
   onDebug?: (msg: string) => void;
-  /**
-   * Read the whole file's frame headers in the background (default true), so
-   * seeks land on the exact sample instead of a Xing TOC estimate (off by up
-   * to ~2 s in VBR files). Downloads the file once more; decodes none of it.
-   */
-  indexWholeFile?: boolean;
   /** Instrumentation: each chunk as it is scheduled (context frame, length in frames). */
   onChunkScheduled?: (startFrame: number, frames: number) => void;
 }
 
 export interface StreamingStats {
   decoder: DecoderKind | null;
-  fetch: FetchStats;
   chunks: number;
-  /** Times a chunk was ready after its slot had passed (audible gap). */
-  underruns: number;
+  /** Times the audio ran out and playback waited (each one an audible gap). */
+  stalls: number;
   /** Decoded bytes (float32) currently held in AudioBuffers + pending output. */
   heldBytes: number;
   maxHeldBytes: number;
-  /** Main-thread milliseconds spent splitting, trimming, resampling, building and scheduling buffers. */
+  /** Main-thread ms spent trimming, resampling, building and scheduling buffers. */
   mainThreadMs: number;
-  /** Main-thread milliseconds inside the decoder (all of WASM decoding; WebCodecs: queueing and copying out). */
+  /** Main-thread ms inside the decoder (sync WASM decoding; queueing and copying otherwise). */
   decoderMs: number;
   /** Seconds of audio produced (at context rate). */
   producedSec: number;
-  /** Bytes skipped re-syncing to frame headers. */
-  resyncSkipped: number;
-}
-
-/** Frame byte offsets learned by parsing in order from the start: makes seeks there exact. */
-class FrameIndex {
-  private a = new Float64Array(4096);
-  count = 0;
-  /** Byte offset just past the last indexed frame (where frame `count` starts). */
-  nextOffset = -1;
-  /** True once the index reaches the end of the file. */
-  complete = false;
-  at(i: number): number {
-    return this.a[i];
-  }
-  /** Record a frame if it is the next one (contiguous from frame 0); ignore it otherwise. */
-  add(offset: number, length: number): void {
-    if (offset !== this.nextOffset) return;
-    if (this.count >= this.a.length) {
-      const n = new Float64Array(this.a.length * 2);
-      n.set(this.a);
-      this.a = n;
-    }
-    this.a[this.count++] = offset;
-    this.nextOffset = offset + length;
-  }
-  /** Index of the frame starting at byte `offset`, or -1. */
-  find(offset: number): number {
-    let lo = 0;
-    let hi = this.count - 1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      const v = this.a[mid];
-      if (v === offset) return mid;
-      if (v < offset) lo = mid + 1;
-      else hi = mid - 1;
-    }
-    return -1;
-  }
 }
 
 interface Chunk {
@@ -121,11 +99,9 @@ interface Chunk {
   bytes: number;
 }
 
-const HEAD_RANGE = 64 * 1024;
 const RANGE_SIZES = [64 * 1024, 256 * 1024];
-const MIN_DECODED_SEC = 2;
-/** Bytes split and decoded per task (~0.7 s of audio at 190 kbit/s). */
-const SLICE_BYTES = 16 * 1024;
+/** Frames handed to the decoder per batch, between yields. */
+const BATCH_FRAMES = 48;
 
 /**
  * Yield to the event loop. A MessageChannel task, not setTimeout: timers are
@@ -144,12 +120,22 @@ function yieldTask(): Promise<void> {
 
 class Run {
   cancelled = false;
-  /** Context frame where output sample 0 plays; null until the first chunk is cut. */
-  t0Frame: number | null;
-  /** First raw sample played (sets the track time of output sample 0). */
+  /** Context frame where output sample 0 plays; null until it is first started. */
+  t0Frame: number | null = null;
+  /** First raw sample played. */
   keepFrom: number;
+  /** One past the last raw sample played (a clip end), or Infinity. */
+  keepTo: number;
+  /** The run's position is exact (frame indices known). */
   exact: boolean;
-  outCut = 0; // output samples cut into chunks
+  /** Reads frames from the source's cache ('cache') or its own Range stream ('stream'). */
+  mode: 'cache' | 'stream';
+  stream: RangeStream | null = null;
+  streamFrom = 0;
+  abort = new AbortController();
+  /** Next frame index to decode (-1: unknown until an estimated seek lands). */
+  nextFrame: number;
+  outCut = 0;
   /** Output not yet cut into chunks: pieces of planar PCM, in order. */
   pending: Float32Array[][] = [];
   pendingLen = 0;
@@ -158,391 +144,362 @@ class Run {
   ended = false;
   /** Output samples in total, once known (input done + flushed). */
   outTotal: number | null = null;
-  decoder: FrameDecoder | null = null;
+  /** Output samples expected, from the frame count (exact runs). */
+  expectedOut: number | null = null;
   resampler: StreamResampler;
-  stream: RangeStream | null = null;
-  abort = new AbortController();
-  /** Raw sample index where the decoder's output starts (first frame fed). */
-  nextFrame: number;
-  /** Paused: output position to continue from. */
-  pausedAt: number | null = null;
-  /** Holds back the end trim (LAME padding) until the stream ends. */
+  /** Paused/prepared/stalled: the output position to continue from. */
+  pausedAt: number | null = 0;
+  stalled = false;
+  /** Start as soon as ready: at this context frame (or null: as soon as possible). */
+  startAt: number | null | undefined = undefined;
   tail: TailHoldback;
   endTrim: number;
-  /** Where an estimated seek landed (byte, frame index we took it for). */
   landing: { byte: number; frame: number } | null = null;
   /** Correction (file-rate samples) to reported time, once the index shows where we really landed. */
   timeShift = 0;
-  /** Decoded samples received (diagnostics). */
-  rawSeen = 0;
-  /** Frames fed to the decoder (diagnostics). */
-  framesFed = 0;
   wake: (() => void) | null = null;
+  rawSeen = 0;
+  readyNotified = false;
 
   constructor(
-    t0Frame: number | null,
     keepFrom: number,
+    keepTo: number,
     exact: boolean,
     firstFrame: number,
+    mode: 'cache' | 'stream',
     resampler: StreamResampler,
     endTrim: number
   ) {
-    this.t0Frame = t0Frame;
     this.keepFrom = keepFrom;
+    this.keepTo = keepTo;
     this.exact = exact;
     this.nextFrame = firstFrame;
+    this.mode = mode;
     this.resampler = resampler;
+    this.endTrim = endTrim;
     // Room for a decoder that flushes its 529-sample priming at the end (WebKit).
     this.tail = new TailHoldback(endTrim + MP3_DECODER_DELAY);
-    this.endTrim = endTrim;
   }
 }
 
 export class StreamingTrack {
-  readonly url: string;
-  info: StreamInfo | null = null;
+  readonly source: TrackSource;
   readonly stats: StreamingStats;
   private readonly ctx: AudioContext;
-  private readonly out: GainNode;
+  private readonly out: AudioNode;
+  private readonly cb: StreamingCallbacks;
   private readonly decoderChoice: DecoderChoice;
+  private readonly wasmWorker: boolean;
   private readonly aheadSec: number;
+  private readonly rebufferSec: number;
+  private readonly startSec: number;
   private readonly policy: ChunkPolicy;
   private readonly leadSec: number;
   private readonly debug: (msg: string) => void;
   private readonly onChunkScheduled: ((startFrame: number, frames: number) => void) | undefined;
-  private readonly index = new FrameIndex();
-  private readonly indexWholeFile: boolean;
-  private indexing = false;
-  private indexAbort: AbortController | null = null;
-  /** decoderMs of runs already stopped. */
-  private decoderMsDone = 0;
   private run: Run | null = null;
-  private opening: Promise<StreamInfo> | null = null;
-  /** Bytes fetched with the head that belong to the first run (from audioOffset). */
-  private headTail: { offset: number; bytes: Uint8Array } | null = null;
+  private decoder: FrameDecoder | null = null;
+  private decoderPromise: Promise<FrameDecoder> | null = null;
+  private decoderMsDone = 0;
   private destroyed = false;
-  private kind: DecoderKind | null = null;
-  /** Called when the end of the track's audio is known (context frame), or when it plays out. */
-  onEndKnown: (endFrame: number) => void = () => {};
-  onEnded: () => void = () => {};
+  /** Fetch stats of runs' own Range streams (seeks past the download). */
+  readonly seekFetch: FetchStats = { bytes: 0, requests: 0, retries: 0 };
 
   constructor(o: StreamingTrackOptions) {
-    this.url = o.url;
+    this.source = o.source;
     this.ctx = o.ctx;
-    this.out = o.ctx.createGain();
-    this.out.connect(o.destination);
+    this.out = o.destination;
+    this.cb = o.callbacks;
     this.decoderChoice = o.decoder ?? 'auto';
+    this.wasmWorker = o.wasmWorker ?? true;
     this.aheadSec = o.aheadSec ?? 20;
+    this.rebufferSec = o.rebufferSec ?? 2.5;
+    this.startSec = o.startSec ?? 1;
     this.policy = o.chunkPolicy ?? DEFAULT_CHUNK_POLICY;
     this.leadSec = o.leadSec ?? 0.03;
     this.debug = o.onDebug ?? (() => {});
     this.onChunkScheduled = o.onChunkScheduled;
-    this.indexWholeFile = o.indexWholeFile ?? true;
     this.stats = {
       decoder: null,
-      fetch: { bytes: 0, requests: 0 },
       chunks: 0,
-      underruns: 0,
+      stalls: 0,
       heldBytes: 0,
       maxHeldBytes: 0,
       mainThreadMs: 0,
       decoderMs: 0,
       producedSec: 0,
-      resyncSkipped: 0,
     };
   }
 
-  get rate(): number {
+  private get rate(): number {
     return this.ctx.sampleRate;
   }
 
-  get duration(): number {
-    const i = this.info;
-    return i?.totalSamples != null ? i.totalSamples / i.sampleRate : NaN;
+  private get info(): StreamInfo {
+    const i = this.source.info;
+    if (!i) throw new Error('gapless streaming: source not opened');
+    return i;
   }
 
-  /** Track time (s) now. */
-  get currentTime(): number {
+  // ---- State -----------------------------------------------------------------
+
+  /** File time (s) now, or null with no run. */
+  get currentFileTime(): number | null {
     const r = this.run;
-    const i = this.info;
-    if (!r || !i) return 0;
+    const i = this.source.info;
+    if (!r || !i) return null;
     this.correctLanding(r);
     const start = (r.keepFrom + r.timeShift - i.startTrim) / i.sampleRate;
     let played: number;
     if (r.pausedAt !== null) played = r.pausedAt;
     else if (r.t0Frame === null) played = 0;
     else played = Math.max(0, Math.round(this.ctx.currentTime * this.rate) - r.t0Frame);
-    if (r.outTotal !== null) played = Math.min(played, r.outTotal);
+    const total = r.outTotal ?? r.expectedOut;
+    if (total !== null) played = Math.min(played, total);
     return start + played / this.rate;
   }
 
-  /** Whether the current run's landing position is exact (false after a TOC-estimated seek). */
+  /** Whether the reported position is exact (false after a TOC-estimated seek, until corrected). */
   get positionExact(): boolean {
     return this.run?.exact ?? true;
   }
 
-  /** Context frame at which this track's audio ends, once known. */
-  get endFrame(): number | null {
-    const r = this.run;
-    if (!r || r.outTotal === null || r.t0Frame === null || r.pausedAt !== null) return null;
-    return r.t0Frame + r.outTotal;
+  /** The file has a LAME tag: start and end are trimmed sample-exactly. */
+  get gaplessExact(): boolean {
+    return this.source.info?.xing?.encoderDelay != null;
   }
 
+  /** A run exists and is (or will be, once buffered) playing. */
   get isPlaying(): boolean {
-    return !!this.run && this.run.pausedAt === null && !this.run.ended;
+    const r = this.run;
+    return !!r && !r.ended && (r.pausedAt === null || r.startAt !== undefined || r.stalled);
   }
 
-  /** The stream's parsed start; only called once open() has resolved. */
-  private need(): StreamInfo {
-    if (!this.info) throw new Error('gapless streaming: track not opened');
-    return this.info;
+  get stalled(): boolean {
+    return !!this.run?.stalled;
   }
 
-  // ---- Opening -------------------------------------------------------------
+  /** Has a prepared or paused run with enough decoded to start at once. */
+  get ready(): boolean {
+    const r = this.run;
+    return !!r && r.pausedAt !== null && this.isBuffered(r);
+  }
 
-  /**
-   * After an estimated seek: once the index reaches the byte we landed on, we
-   * know which frame it really was. Correct the reported time (the audio is
-   * unaffected: it plays out to the real end of the stream either way).
-   */
-  private correctLanding(r: Run): void {
-    if (!r.landing || this.index.nextOffset <= r.landing.byte) return;
-    const idx = this.index.find(r.landing.byte);
-    if (idx >= 0) {
-      r.timeShift = (idx - r.landing.frame) * this.need().samplesPerFrame;
-      r.exact = true;
-      this.debug(
-        `streaming: landing corrected by ${(r.timeShift / this.need().sampleRate).toFixed(3)} s`
-      );
-    }
-    r.landing = null;
+  /** The run starts (or continues) at this file time; null without one. */
+  get runStartFileTime(): number | null {
+    const r = this.run;
+    const i = this.source.info;
+    if (!r || !i) return null;
+    return (r.keepFrom - i.startTrim) / i.sampleRate;
   }
 
   /**
-   * Walk the rest of the file reading only frame headers (the bytes are
-   * dropped), so later seeks land exactly. Costs the download today's design
-   * makes anyway, but none of the decoding or memory. Yields the link to
-   * playback whenever the current run is short of audio.
+   * Context time at which the audio ends, while playing: exact once the frame
+   * count gives it (or the input is done), else an estimate.
    */
-  private async runIndexer(): Promise<void> {
-    const info = this.info;
-    if (!this.indexWholeFile || this.indexing || this.index.complete || !info) return;
-    this.indexing = true;
-    const abort = new AbortController();
-    this.indexAbort = abort;
-    try {
-      const stream = new RangeStream(
-        this.url,
-        this.index.nextOffset,
-        abort.signal,
-        this.stats.fetch,
-        [512 * 1024]
-      );
-      const splitter = new FrameSplitter(stream.pos, info.header, true);
-      for (;;) {
-        while (!this.destroyed && this.run && !this.run.inputDone && !this.enoughAhead(this.run)) {
-          await new Promise((resolve) => setTimeout(resolve, 250));
-        }
-        if (this.destroyed) return;
-        const v = await stream.read();
-        const t0 = performance.now();
-        for (const f of splitter.push(v ?? new Uint8Array(0), v === null)) {
-          this.index.add(f.offset, f.data.length);
-        }
-        this.stats.mainThreadMs += performance.now() - t0;
-        if (v === null) {
-          this.index.complete = true;
-          this.debug(`streaming: indexed all ${this.index.count} frames`);
-          return;
-        }
-        await yieldTask();
-      }
-    } catch (e) {
-      if (!this.destroyed) this.debug(`streaming: indexer stopped: ${(e as Error).message}`);
-    } finally {
-      this.indexing = false;
-    }
+  get endTime(): number | null {
+    const r = this.run;
+    if (!r || r.t0Frame === null || r.pausedAt !== null || r.ended) return null;
+    const total = r.outTotal ?? r.expectedOut ?? this.estimatedOut(r);
+    if (total === null) return null;
+    return (r.t0Frame + total) / this.rate;
   }
 
-  /** Fetch and parse the start of the file (ID3 skipped, Xing/LAME read). */
-  open(): Promise<StreamInfo> {
-    this.opening ??= this.readHead();
-    return this.opening;
+  private estimatedOut(r: Run): number | null {
+    const i = this.source.info;
+    if (!i) return null;
+    return expectedOutput(i, r.keepFrom, r.keepTo, this.rate);
   }
 
-  private async readHead(): Promise<StreamInfo> {
-    const abort = new AbortController();
-    let start = 0;
-    let head = new Uint8Array(0);
-    let stream = new RangeStream(this.url, 0, abort.signal, this.stats.fetch, [
-      HEAD_RANGE,
-      256 * 1024,
-    ]);
-    try {
-      for (;;) {
-        const v = await stream.read();
-        const t0 = performance.now();
-        if (v) {
-          const n = new Uint8Array(head.length + v.length);
-          n.set(head);
-          n.set(v, head.length);
-          head = n;
-        }
-        // A big ID3 tag (cover art): don't download it, skip to the audio.
-        if (start === 0 && head.length >= 10) {
-          const id3 = id3v2Size(head);
-          if (id3 > HEAD_RANGE) {
-            stream.cancel();
-            this.debug(`streaming: skipping ${id3} bytes of ID3v2`);
-            start = id3;
-            head = new Uint8Array(0);
-            stream = new RangeStream(this.url, id3, abort.signal, this.stats.fetch, [
-              HEAD_RANGE,
-              256 * 1024,
-            ]);
-            continue;
-          }
-        }
-        // parseStreamStart wants offsets from byte 0; with a skipped tag, fake the prefix.
-        const info = start ? this.parseAfterId3(head, start) : parseStreamStart(head);
-        this.stats.mainThreadMs += performance.now() - t0;
-        if (info) {
-          this.info = info;
-          this.index.nextOffset = info.audioOffset;
-          this.headTail = {
-            offset: info.audioOffset,
-            bytes: head.subarray(info.audioOffset - start),
-          };
-          this.headStream = stream;
-          this.headAbort = abort;
-          this.debug(
-            `streaming: ${info.sampleRate} Hz ${info.channels} ch, ` +
-              `${info.totalFrames} frames, trim ${info.startTrim}/${info.endTrim}, ` +
-              `${info.xing?.encoder ?? 'no LAME tag'}, audio at byte ${info.audioOffset}`
-          );
-          return info;
-        }
-        if (!v) throw new Error('gapless streaming: file ended before the first frame');
-      }
-    } catch (e) {
-      abort.abort();
-      throw e;
-    }
-  }
-
-  /** The head stream, still open after the first frames: the first run continues it. */
-  private headStream: RangeStream | null = null;
-  private headAbort: AbortController | null = null;
-
-  private parseAfterId3(head: Uint8Array, start: number): StreamInfo | null {
-    const first = findFrameSync(head, 0, 2, head.length < 8192);
-    if (first < 0) return null;
-    // Re-base: parseStreamStart sees a stream without the tag.
-    const info = parseStreamStart(head.subarray(first));
-    if (!info) return null;
-    const shift = start + first;
-    return {
-      ...info,
-      firstFrameOffset: info.firstFrameOffset + shift,
-      audioOffset: info.audioOffset + shift,
-    };
-  }
-
-  private async decoderKind(info: StreamInfo): Promise<DecoderKind> {
-    if (this.kind) return this.kind;
-    let k: DecoderKind = 'wasm';
-    if (this.decoderChoice === 'webcodecs') k = 'webcodecs';
-    else if (
-      this.decoderChoice === 'auto' &&
-      (await webCodecsSupportsMp3(info.sampleRate, info.channels))
-    )
-      k = 'webcodecs';
-    this.kind = k;
-    this.stats.decoder = k;
-    return k;
-  }
-
-  // ---- Runs ----------------------------------------------------------------
+  // ---- Runs --------------------------------------------------------------------
 
   /**
-   * Start playing at track time `time`. `atFrame`: the context frame its first
-   * sample plays at (gapless: the previous track's end), or null for as soon
-   * as possible.
+   * Start a run at `fileTime`, stopping before `endFileTime` (a clip end, or
+   * null for the file end), paused until play(). Begins downloading and
+   * decoding; onReady fires once it could start at once.
    */
-  async start(time = 0, atFrame: number | null = null): Promise<void> {
-    const info = await this.open();
+  async prepare(fileTime: number, endFileTime: number | null): Promise<void> {
+    const info = await this.source.open();
     if (this.destroyed) return;
     this.stopRun();
-    const kind = await this.decoderKind(info);
-    const resampler = new StreamResampler(info.sampleRate, this.rate, info.channels);
-    let run: Run;
-    let stream: RangeStream;
-    if (time <= 0) {
-      run = new Run(atFrame, info.startTrim, true, 0, resampler, info.endTrim);
-      this.run = run;
-      if (this.headStream && this.headTail) {
-        stream = this.headStream;
-        run.abort = this.headAbort ?? run.abort;
-        this.headStream = null;
-      } else {
-        stream = new RangeStream(
-          this.url,
-          info.audioOffset,
-          run.abort.signal,
-          this.stats.fetch,
-          RANGE_SIZES
-        );
-      }
-    } else {
-      const plan = planSeek(info, time, this.index);
-      if (!plan) throw new Error('gapless streaming: cannot seek (no Xing TOC)');
-      run = new Run(atFrame, plan.keepFrom, plan.exact, plan.frame, resampler, info.endTrim);
-      this.run = run;
-      // Re-syncing an estimate may need a few bytes before the frame we land on.
-      stream = new RangeStream(
-        this.url,
-        plan.byte,
-        run.abort.signal,
-        this.stats.fetch,
-        RANGE_SIZES
-      );
-      this.dropHead();
-    }
-    const dec = await createDecoder(kind, info.sampleRate, info.channels, info.samplesPerFrame);
-    if (run.cancelled) {
-      dec.close();
-      return;
-    }
-    run.decoder = dec;
-    dec.onOutput = (pcm) => this.onPcm(run, pcm);
-    dec.onError = (e) => this.debug(`streaming: decoder error ${e.message}`);
-    run.stream = stream;
-    void this.pump(run, stream, dec).catch((e: unknown) => {
-      if (!run.cancelled) this.debug(`streaming: pump failed: ${(e as Error).message}`);
+    const plan = planStart(info, fileTime, {
+      count: this.source.index.count,
+      downloadedTo: this.source.downloadedTo,
+      complete: this.source.complete,
     });
+    const keepTo = endFileTime === null ? Infinity : rawAt(info, endFileTime);
+    const resampler = new StreamResampler(info.sampleRate, this.rate, info.channels);
+    const run =
+      plan.mode === 'cache'
+        ? new Run(plan.keepFrom, keepTo, true, plan.frame, 'cache', resampler, info.endTrim)
+        : new Run(plan.keepFrom, keepTo, false, -1, 'stream', resampler, info.endTrim);
+    if (plan.mode === 'estimate') run.streamFrom = plan.byte;
+    run.expectedOut = run.exact ? expectedOutput(info, run.keepFrom, keepTo, this.rate) : null;
+    this.run = run;
+    // A track that is only preloading downloads just its start for now.
+    const spf = info.samplesPerFrame;
+    const need = Math.ceil(((this.rebufferSec + 3) * info.sampleRate) / spf);
+    this.source.allowUpTo(plan.mode === 'cache' ? plan.frame + need : this.source.index.count);
+    void this.pump(run).catch((e: unknown) => this.fail(run, e));
   }
 
-  private dropHead(): void {
-    this.headStream?.cancel();
-    this.headAbort?.abort();
-    this.headStream = null;
-    this.headTail = null;
+  /**
+   * Play: continue the run (preparing one at `fileTime` first if there is
+   * none). Its next sample plays at context frame `atFrame`, or as soon as
+   * possible; if it isn't buffered yet, once it is.
+   */
+  play(atFrame: number | null = null): void {
+    const r = this.run;
+    if (!r) return;
+    this.source.allowUpTo(Infinity);
+    if (r.pausedAt === null) return;
+    r.startAt = atFrame;
+    this.maybeStart(r);
   }
 
-  private async pump(run: Run, stream: RangeStream, dec: FrameDecoder): Promise<void> {
-    const info = this.need();
-    const like = info.header;
-    // Exact runs start on a known frame; estimated ones re-sync first.
-    const head = run.exact && run.nextFrame === 0 ? this.headTail : null;
-    const fromHead = !!head;
-    const splitter = new FrameSplitter(head ? head.offset : stream.pos, like, run.exact);
-    let first = true;
+  /** Play from the start of a prepared run when it is ready, or now if it already is. */
+  private maybeStart(r: Run): void {
+    if (r.cancelled || r.pausedAt === null || r.startAt === undefined) return;
+    if (!this.isBuffered(r)) return;
+    let at = r.startAt;
+    const soonest = Math.ceil(this.ctx.currentTime * this.rate) + Math.round(this.leadSec * this.rate);
+    if (at !== null && at < soonest) {
+      this.debug(`streaming: start ${((soonest - at) / this.rate).toFixed(3)} s late`);
+      at = null;
+    }
+    r.startAt = undefined;
+    const wasStalled = r.stalled;
+    r.stalled = false;
+    this.resume(r, at);
+    if (wasStalled) this.cb.onStall(false);
+    if (at === null || wasStalled) this.cb.onEndChanged();
+  }
+
+  pause(): void {
+    const r = this.run;
+    if (!r) return;
+    r.startAt = undefined;
+    if (r.stalled) {
+      r.stalled = false;
+      this.cb.onStall(false);
+    }
+    if (r.pausedAt !== null) return;
+    const now = Math.round(this.ctx.currentTime * this.rate);
+    r.pausedAt = r.t0Frame === null ? 0 : Math.max(0, now - r.t0Frame);
+    this.stopNodes(r);
+  }
+
+  /** Stop the run (unscheduling everything) and let it go. */
+  stop(): void {
+    this.stopRun();
+  }
+
+  private isBuffered(r: Run): boolean {
+    if (r.inputDone) return true;
+    const from = r.pausedAt ?? 0;
+    // A first start needs startSec; after running out, more (rebufferSec), so
+    // a link barely keeping up doesn't stall again straight away.
+    const need = r.stalled ? this.rebufferSec : this.startSec;
+    return (r.outCut + r.pendingLen - from) / this.rate >= need;
+  }
+
+  private resume(r: Run, atFrame: number | null): void {
+    const p = r.pausedAt ?? 0;
+    const nowFrame = Math.ceil(this.ctx.currentTime * this.rate) + Math.round(this.leadSec * this.rate);
+    r.t0Frame = (atFrame ?? nowFrame) - p;
+    r.pausedAt = null;
+    r.chunks = r.chunks.filter((c) => {
+      if (c.outPos + c.buffer.length > p) return true;
+      this.held(-c.bytes);
+      return false;
+    });
+    for (const c of r.chunks) this.schedule(r, c, Math.max(0, p - c.outPos));
+    this.cutChunks(r);
+    r.wake?.();
+  }
+
+  private stopNodes(r: Run): void {
+    for (const c of r.chunks) {
+      const n = c.node;
+      c.node = null;
+      if (n) {
+        n.onended = null;
+        try {
+          n.stop();
+        } catch {
+          /* not started */
+        }
+        n.disconnect();
+      }
+    }
+  }
+
+  private stopRun(): void {
+    const r = this.run;
+    if (!r) return;
+    r.cancelled = true;
+    r.abort.abort();
+    r.stream?.cancel();
+    r.wake?.();
+    this.stopNodes(r);
+    for (const c of r.chunks) this.held(-c.bytes);
+    this.held(-r.pendingLen * (this.source.info?.channels ?? 2) * 4);
+    r.chunks = [];
+    r.pending = [];
+    r.pendingLen = 0;
+    if (r.stalled) this.cb.onStall(false);
+    this.run = null;
+  }
+
+  private fail(run: Run, e: unknown): void {
+    if (run.cancelled || this.destroyed) return;
+    const err = e instanceof Error ? e : new Error(String(e));
+    this.debug(`streaming: run failed: ${err.message}`);
+    this.cb.onError(err);
+  }
+
+  // ---- Decoding pipeline -----------------------------------------------------
+
+  private async getDecoder(): Promise<FrameDecoder> {
+    if (this.decoder) {
+      await this.decoder.reset();
+      return this.decoder;
+    }
+    this.decoderPromise ??= (async () => {
+      const info = this.info;
+      let kind: DecoderKind = 'wasm';
+      if (this.decoderChoice === 'webcodecs') kind = 'webcodecs';
+      else if (
+        this.decoderChoice === 'auto' &&
+        (await webCodecsSupportsMp3Cached(info.sampleRate, info.channels))
+      )
+        kind = 'webcodecs';
+      this.stats.decoder = kind;
+      const d = await createDecoder(kind, info.sampleRate, info.channels, info.samplesPerFrame, {
+        worker: this.wasmWorker,
+      });
+      this.decoder = d;
+      return d;
+    })();
+    return this.decoderPromise;
+  }
+
+  private async pump(run: Run): Promise<void> {
+    const info = this.info;
+    const dec = await this.getDecoder();
+    if (run.cancelled) return;
+    dec.onOutput = (pcm) => this.onPcm(run, pcm);
+    dec.onError = (e) => this.fail(run, e);
+    const spf = info.samplesPerFrame;
+    // A clip that ends inside the file: decode just past its end, then stop.
+    const clipInside = run.keepTo < rawEnd(info);
+    const lastFrame = clipInside ? Math.ceil(run.keepTo / spf) + 1 : Infinity;
+    let splitter: FrameSplitter | null = null;
     let lastYield = performance.now();
+    let eof = false;
     for (;;) {
       if (run.cancelled) return;
-      // Backpressure: enough decoded ahead (and the decoder isn't backed up).
-      while (!run.cancelled && this.enoughAhead(run)) {
-        void this.runIndexer();
+      while (!run.cancelled && this.enoughAhead(run, dec)) {
         await new Promise<void>((resolve) => {
           run.wake = resolve;
           setTimeout(resolve, 1000);
@@ -550,101 +507,137 @@ export class StreamingTrack {
         run.wake = null;
       }
       if (run.cancelled) return;
-      let bytes: Uint8Array | null;
-      if (first && fromHead && this.headTail) {
-        bytes = this.headTail.bytes;
-        this.headTail = null;
-      } else bytes = await stream.read();
-      first = false;
-      if (run.cancelled) return;
-      const final = bytes === null;
-      // Small slices with yields in between: a 256 KB read is ~10 s of audio,
-      // too much to decode (WASM) and resample in one task.
-      const all = bytes ?? new Uint8Array(0);
-      for (let off = 0; off < all.length || (final && off === 0); off += SLICE_BYTES) {
+      const frames: IndexedFrame[] = [];
+      if (run.mode === 'cache') {
+        const i = run.nextFrame;
+        if (i > lastFrame) {
+          eof = true;
+        } else {
+          await this.source.waitFor(i);
+          if (run.cancelled) return;
+          const idx = this.source.index;
+          if (i >= idx.count) {
+            if (this.source.error) throw this.source.error;
+            if (this.source.complete) eof = true;
+          } else {
+            const end = Math.min(idx.count, i + BATCH_FRAMES, lastFrame + 1);
+            for (let k = i; k < end; k++) {
+              const data = this.source.frame(k);
+              if (!data) {
+                // Evicted from the cache: fetch from its exact offset ourselves.
+                run.mode = 'stream';
+                run.streamFrom = idx.at(k);
+                break;
+              }
+              frames.push({ offset: idx.at(k), data, index: k });
+            }
+            run.nextFrame += frames.length;
+            this.source.setReadFrame(run.nextFrame);
+          }
+        }
+      } else {
+        if (!run.stream) {
+          run.stream = new RangeStream(
+            this.source.url,
+            run.streamFrom,
+            run.abort.signal,
+            this.seekFetch,
+            RANGE_SIZES
+          );
+          splitter = new FrameSplitter(run.streamFrom, info.header, run.exact);
+        }
+        const bytes = await run.stream.read();
+        if (run.cancelled) return;
         const t0 = performance.now();
-        const frames = splitter.push(
-          all.subarray(off, off + SLICE_BYTES),
-          final && off + SLICE_BYTES >= all.length
-        );
-        this.stats.resyncSkipped = splitter.skipped;
-        const indexed: IndexedFrame[] = [];
-        for (const f of frames) {
+        for (const f of splitter!.push(bytes ?? new Uint8Array(0), bytes === null)) {
           if (!run.exact && run.nextFrame < 0) {
-            // First frame after an estimated seek: estimate where we are.
             const est = estimateLanding(info, f.offset);
             run.nextFrame = est.frame;
             run.keepFrom = est.keepFrom;
             run.landing = { byte: f.offset, frame: est.frame };
             this.debug(`streaming: estimated landing frame ${est.frame} at byte ${f.offset}`);
           }
-          const idx = run.nextFrame++;
-          if (run.exact) this.index.add(f.offset, f.data.length);
-          indexed.push({ ...f, index: idx });
+          if (run.nextFrame > lastFrame) break;
+          frames.push({ ...f, index: run.nextFrame++ });
         }
         this.stats.mainThreadMs += performance.now() - t0;
-        run.framesFed += indexed.length;
-        if (indexed.length) dec.decode(indexed);
-        if (performance.now() - lastYield > 8) {
-          await yieldTask();
-          lastYield = performance.now();
-          if (run.cancelled) return;
-        }
-        if (!all.length) break;
+        if (bytes === null || run.nextFrame > lastFrame) eof = true;
       }
-      if (final) {
+      if (frames.length) dec.decode(frames);
+      if (performance.now() - lastYield > 8) {
+        await yieldTask();
+        lastYield = performance.now();
+        if (run.cancelled) return;
+      }
+      if (eof) {
         await dec.flush();
         if (run.cancelled) return;
-        this.debug(
-          `streaming: decoder flushed: ${run.framesFed} frames in, ${run.rawSeen} samples out ` +
-            `(${run.rawSeen - run.framesFed * info.samplesPerFrame} vs frames × spf)`
-        );
-        run.inputDone = true;
-        const t1 = performance.now();
-        // Release the held tail, minus the padding (and any decoder tail).
-        const last = run.tail.finish(run.endTrim + dec.tailExtra);
-        if (last[0]?.length) this.appendOut(run, run.resampler.push(last));
-        this.appendOut(run, run.resampler.push(this.emptyPlanes(), true));
-        this.stats.mainThreadMs += performance.now() - t1;
-        run.outTotal = run.outCut + run.pendingLen;
-        this.cutChunks(run);
+        this.finishInput(run, dec, clipInside);
         return;
       }
     }
   }
 
-  private emptyPlanes(): Float32Array[] {
-    return Array.from({ length: this.need().channels }, () => new Float32Array(0));
+  private finishInput(run: Run, dec: FrameDecoder, clipInside: boolean): void {
+    const t0 = performance.now();
+    run.inputDone = true;
+    // At a clip end keepSlice already cut; at the file end drop the padding
+    // (and whatever the decoder adds past the end).
+    const last = run.tail.finish(clipInside ? 0 : run.endTrim + dec.tailExtra);
+    if (last[0]?.length) this.appendOut(run, run.resampler.push(last));
+    this.appendOut(run, run.resampler.push(this.emptyPlanes(), true));
+    this.stats.mainThreadMs += performance.now() - t0;
+    run.outTotal = run.outCut + run.pendingLen;
+    if (run.expectedOut !== null && run.expectedOut !== run.outTotal) {
+      this.debug(`streaming: ${run.outTotal - run.expectedOut} samples more than expected`);
+    }
+    if (run.expectedOut !== run.outTotal) this.cb.onEndChanged();
+    this.cutChunks(run);
+    if (run.pausedAt !== null) {
+      if (run.startAt !== undefined || run.stalled) this.maybeStart(run);
+      else if (!run.readyNotified) {
+        run.readyNotified = true;
+        this.cb.onReady();
+      }
+    }
   }
 
-  private enoughAhead(run: Run): boolean {
-    if ((run.decoder?.pending ?? 0) > 200) return true;
-    const decodedSec = (run.outCut + run.pendingLen) / this.rate;
-    if (run.t0Frame === null || run.pausedAt !== null) return decodedSec >= MIN_DECODED_SEC;
+  private emptyPlanes(): Float32Array[] {
+    return Array.from({ length: this.info.channels }, () => new Float32Array(0));
+  }
+
+  private enoughAhead(run: Run, dec: FrameDecoder): boolean {
+    if (dec.pending > 200) return true;
+    const decodedSec = (run.outCut + run.pendingLen - (run.pausedAt ?? 0)) / this.rate;
+    if (run.t0Frame === null || run.pausedAt !== null) {
+      // Prepared, paused or stalled: buffer what a start needs, a little more.
+      return decodedSec >= this.rebufferSec + 1;
+    }
     const ahead = (run.t0Frame + run.outCut + run.pendingLen) / this.rate - this.ctx.currentTime;
-    return ahead >= this.aheadSec && decodedSec >= MIN_DECODED_SEC;
+    return ahead >= this.aheadSec;
   }
 
   private onPcm(run: Run, pcm: DecodedPcm): void {
     if (run.cancelled) return;
-    this.stats.decoderMs = this.decoderMsDone + (run.decoder?.busyMs ?? 0);
+    this.stats.decoderMs = this.decoderMsDone + (this.decoder?.busyMs ?? 0);
     const t0 = performance.now();
-    const blockStart = pcm.rawStart;
     const len = pcm.channels[0].length;
     run.rawSeen += len;
-    if (run.rawSeen === len) {
-      this.debug(
-        `streaming: first pcm block rawStart=${blockStart} len=${len} keepFrom=${run.keepFrom}`
-      );
-    }
-    // Start trim here; the end trim is held back until the stream ends.
-    const [a, b] = keepSlice(blockStart, len, run.keepFrom, Infinity);
+    const [a, b] = keepSlice(pcm.rawStart, len, run.keepFrom, run.keepTo);
     if (b > a) {
       const kept = run.tail.push(pcm.channels.map((c) => c.subarray(a, b)));
       if (kept[0].length) this.appendOut(run, run.resampler.push(kept));
     }
     this.stats.mainThreadMs += performance.now() - t0;
     this.cutChunks(run);
+    if (run.pausedAt !== null) {
+      const wasReady = this.isBuffered(run);
+      if (run.startAt !== undefined || run.stalled) this.maybeStart(run);
+      else if (wasReady && !run.readyNotified) {
+        run.readyNotified = true;
+        this.cb.onReady();
+      }
+    }
   }
 
   private appendOut(run: Run, planes: Float32Array[]): void {
@@ -655,7 +648,6 @@ export class StreamingTrack {
     this.held(n * planes.length * 4);
   }
 
-  /** Copy the first `n` pending samples into `buffer` and drop them from pending. */
   private takePending(run: Run, buffer: AudioBuffer, n: number): void {
     let at = 0;
     while (at < n) {
@@ -683,21 +675,23 @@ export class StreamingTrack {
 
   private cutChunks(run: Run): void {
     for (;;) {
-      if (run.cancelled || run.pausedAt !== null) return;
+      // Prepared or paused runs cut too (into unscheduled chunks), so resuming is instant.
+      if (run.cancelled) return;
       const ahead =
-        run.t0Frame === null ? 0 : (run.t0Frame + run.outCut) / this.rate - this.ctx.currentTime;
-      const eof = run.inputDone;
+        run.t0Frame === null || run.pausedAt !== null
+          ? Infinity
+          : (run.t0Frame + run.outCut) / this.rate - this.ctx.currentTime;
       const n = nextChunkLength(
         run.pendingLen,
         this.rate,
         run.outCut > 0 ? 1 : 0,
         ahead,
-        eof,
+        run.inputDone,
         this.policy
       );
       if (!n) return;
       const t0 = performance.now();
-      const buffer = this.ctx.createBuffer(this.need().channels, n, this.rate);
+      const buffer = this.ctx.createBuffer(this.info.channels, n, this.rate);
       this.takePending(run, buffer, n);
       const chunk: Chunk = {
         outPos: run.outCut,
@@ -709,140 +703,87 @@ export class StreamingTrack {
       run.chunks.push(chunk);
       this.stats.chunks++;
       this.stats.producedSec += n / this.rate;
-      this.schedule(run, chunk);
+      if (run.pausedAt === null) this.schedule(run, chunk);
       this.stats.mainThreadMs += performance.now() - t0;
-      if (run.inputDone && run.pendingLen === 0 && run.outTotal !== null && run.t0Frame !== null) {
-        this.onEndKnown(run.t0Frame + run.outTotal);
-      }
+      if (run.cancelled || run.pausedAt !== null) continue;
     }
   }
 
   private schedule(run: Run, chunk: Chunk, offsetSamples = 0): void {
+    if (run.t0Frame === null) return;
     const nowFrame = Math.ceil(this.ctx.currentTime * this.rate);
-    const lead = Math.round(this.leadSec * this.rate);
-    if (run.t0Frame === null) run.t0Frame = nowFrame + lead - chunk.outPos;
     const startFrame = run.t0Frame + chunk.outPos + offsetSamples;
     if (startFrame < nowFrame + Math.round(0.003 * this.rate)) {
-      // Missed its slot: shift the run (an audible gap, but no overlap).
-      const shift = nowFrame + lead - startFrame;
-      run.t0Frame += shift;
-      this.stats.underruns++;
-      this.debug(`streaming: underrun, shifted ${(shift / this.rate).toFixed(3)} s`);
-      // Re-time chunks already scheduled after this one? They're all earlier.
+      // Too late to join on: the audio ran out. Stall here (an honest gap,
+      // reported) rather than shifting the timeline under the queue.
+      this.stall(run, chunk.outPos + offsetSamples);
+      return;
     }
     const node = this.ctx.createBufferSource();
     node.buffer = chunk.buffer;
     node.connect(this.out);
-    node.onended = () => {
-      if (chunk.node !== node) return;
-      chunk.node = null;
-      node.disconnect();
-      if (run.pausedAt !== null || run.cancelled) return;
-      // Played out: let go of it.
-      const i = run.chunks.indexOf(chunk);
-      if (i >= 0) run.chunks.splice(i, 1);
-      this.held(-chunk.bytes);
-      run.wake?.();
-      if (
-        run.inputDone &&
-        run.outTotal !== null &&
-        chunk.outPos + chunk.buffer.length >= run.outTotal
-      ) {
-        run.ended = true;
-        this.onEnded();
-      }
-    };
+    node.onended = () => this.chunkEnded(run, chunk, node);
     chunk.node = node;
-    this.onChunkScheduled?.(
-      run.t0Frame + chunk.outPos + offsetSamples,
-      chunk.buffer.length - offsetSamples
-    );
-    node.start(
-      chunkWhen(run.t0Frame, chunk.outPos + offsetSamples, this.rate),
-      offsetSamples / this.rate
-    );
+    this.onChunkScheduled?.(startFrame, chunk.buffer.length - offsetSamples);
+    node.start(chunkWhen(run.t0Frame, chunk.outPos + offsetSamples, this.rate), offsetSamples / this.rate);
   }
 
-  // ---- Pause / resume / seek -------------------------------------------------
-
-  pause(): void {
-    const r = this.run;
-    if (!r || r.pausedAt !== null) return;
-    const now = Math.round(this.ctx.currentTime * this.rate);
-    r.pausedAt = r.t0Frame === null ? 0 : Math.max(0, now - r.t0Frame);
-    for (const c of r.chunks) {
-      const n = c.node;
-      c.node = null;
-      if (n) {
-        n.onended = null;
-        try {
-          n.stop();
-        } catch {
-          /* not started */
-        }
-        n.disconnect();
-      }
+  private chunkEnded(run: Run, chunk: Chunk, node: AudioBufferSourceNode): void {
+    if (chunk.node !== node) return;
+    chunk.node = null;
+    node.disconnect();
+    if (run.pausedAt !== null || run.cancelled) return;
+    const i = run.chunks.indexOf(chunk);
+    if (i >= 0) run.chunks.splice(i, 1);
+    this.held(-chunk.bytes);
+    run.wake?.();
+    const end = chunk.outPos + chunk.buffer.length;
+    if (run.inputDone && run.outTotal !== null && end >= run.outTotal) {
+      run.ended = true;
+      this.cb.onEnded();
+      return;
     }
+    // Nothing scheduled after this one: the audio has run out.
+    if (end >= run.outCut) this.stall(run, end);
   }
 
-  /** Continue a paused run; its next sample plays at `atFrame` (or as soon as possible). */
-  resume(atFrame: number | null = null): void {
-    const r = this.run;
-    if (!r || r.pausedAt === null) return;
-    const p = r.pausedAt;
-    const nowFrame =
-      Math.ceil(this.ctx.currentTime * this.rate) + Math.round(this.leadSec * this.rate);
-    r.t0Frame = (atFrame ?? nowFrame) - p;
-    r.pausedAt = null;
-    // Chunks entirely before the pause point are done.
-    r.chunks = r.chunks.filter((c) => {
-      if (c.outPos + c.buffer.length > p) return true;
-      this.held(-c.bytes);
-      return false;
-    });
-    for (const c of r.chunks) this.schedule(r, c, Math.max(0, p - c.outPos));
-    this.cutChunks(r);
-    r.wake?.();
+  private stall(run: Run, at: number): void {
+    if (run.stalled || run.pausedAt !== null) return;
+    run.stalled = true;
+    run.pausedAt = at;
+    run.startAt = null;
+    this.stopNodes(run);
+    this.stats.stalls++;
+    this.debug(`streaming: stalled at ${(at / this.rate).toFixed(2)} s into the run, rebuffering`);
+    this.cb.onStall(true);
+    this.cb.onEndChanged();
+    run.wake?.();
   }
 
-  /** Jump to track time `t`, playing as soon as possible (or staying paused). */
-  async seek(t: number): Promise<void> {
-    const wasPaused = !!this.run && this.run.pausedAt !== null;
-    await this.start(t, null);
-    if (wasPaused) this.pause();
-  }
-
-  private stopRun(): void {
-    const r = this.run;
-    if (!r) return;
-    r.cancelled = true;
-    r.abort.abort();
-    r.stream?.cancel();
-    this.decoderMsDone += r.decoder?.busyMs ?? 0;
-    r.decoder?.close();
-    r.wake?.();
-    for (const c of r.chunks) {
-      if (c.node) {
-        c.node.onended = null;
-        try {
-          c.node.stop();
-        } catch {
-          /* not started */
-        }
-        c.node.disconnect();
-      }
-      this.held(-c.bytes);
-    }
-    this.held(-r.pendingLen * this.need().channels * 4);
-    r.chunks = [];
-    this.run = null;
+  /**
+   * After an estimated seek: once the index reaches the byte we landed on, we
+   * know which frame it really was. Correct the reported time (the audio is
+   * unaffected) and the end time with it.
+   */
+  private correctLanding(r: Run): void {
+    if (!r.landing || this.source.index.nextOffset <= r.landing.byte) return;
+    const idx = this.source.index.find(r.landing.byte);
+    const landing = r.landing;
+    r.landing = null;
+    if (idx < 0) return;
+    const info = this.info;
+    r.timeShift = (idx - landing.frame) * info.samplesPerFrame;
+    r.exact = true;
+    r.expectedOut = expectedOutput(info, r.keepFrom + r.timeShift, r.keepTo + r.timeShift, this.rate);
+    this.debug(`streaming: landing corrected by ${(r.timeShift / info.sampleRate).toFixed(3)} s`);
+    queueMicrotask(() => this.cb.onEndChanged());
   }
 
   destroy(): void {
     this.destroyed = true;
-    this.indexAbort?.abort();
     this.stopRun();
-    this.dropHead();
-    this.out.disconnect();
+    if (this.decoder) this.decoderMsDone += this.decoder.busyMs;
+    this.decoder?.close();
+    this.decoder = null;
   }
 }

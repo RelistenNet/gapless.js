@@ -1,20 +1,37 @@
 // ---------------------------------------------------------------------------
 // Sequential byte stream over HTTP Range requests, pulled by the consumer.
 // Not calling read() is the backpressure: at most one range is in flight.
+// Network errors (and 408/429/5xx) are retried with backoff, resuming at the
+// byte where the stream stopped; after the last retry read() throws.
 // ---------------------------------------------------------------------------
 
 export interface FetchStats {
   bytes: number;
   requests: number;
+  retries: number;
+}
+
+/** Waits before each retry (ms); one entry per retry. */
+export const DEFAULT_RETRY_DELAYS = [300, 1000, 3000];
+
+function retryable(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+function isAbort(e: unknown): boolean {
+  return e instanceof Error && e.name === 'AbortError';
 }
 
 export class RangeStream {
   /** Next byte the consumer will get. */
   pos: number;
+  /** Whether the server honours Range (null until the first response). */
+  rangeSupported: boolean | null = null;
   private readonly url: string;
   private readonly signal: AbortSignal;
   private readonly sizes: number[];
   private readonly stats: FetchStats;
+  private readonly retryDelays: number[];
   private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   /** Range requests made by this stream. */
   private n = 0;
@@ -25,26 +42,44 @@ export class RangeStream {
   private skip = 0;
   private whole = false;
   private eof = false;
+  /** Failures in a row (reset by any successful read). */
+  private failures = 0;
 
   /**
    * `sizes`: bytes per range request; the last entry repeats. A small first
    * range gets the first frames sooner on a slow link.
    */
-  constructor(url: string, start: number, signal: AbortSignal, stats: FetchStats, sizes: number[]) {
+  constructor(
+    url: string,
+    start: number,
+    signal: AbortSignal,
+    stats: FetchStats,
+    sizes: number[],
+    retryDelays: number[] = DEFAULT_RETRY_DELAYS
+  ) {
     this.url = url;
     this.pos = start;
     this.signal = signal;
     this.stats = stats;
     this.sizes = sizes;
+    this.retryDelays = retryDelays;
   }
 
   async read(): Promise<Uint8Array | null> {
     for (;;) {
       if (this.eof) return null;
-      if (!this.reader) await this.open();
-      if (!this.reader) return null;
-      const { done, value } = await this.reader.read();
-      if (done) {
+      let value: Uint8Array | undefined;
+      let done: boolean;
+      try {
+        if (!this.reader) await this.open();
+        if (!this.reader) return null;
+        ({ done, value } = await this.reader.read());
+      } catch (e) {
+        if (isAbort(e) || this.signal.aborted) throw e;
+        await this.backoff(e);
+        continue;
+      }
+      if (done || !value) {
         this.reader = null;
         // A short range means the file ended inside it.
         if (this.whole || this.got < this.asked) {
@@ -53,6 +88,7 @@ export class RangeStream {
         }
         continue;
       }
+      this.failures = 0;
       this.stats.bytes += value.length;
       let v = value;
       if (this.skip > 0) {
@@ -67,6 +103,27 @@ export class RangeStream {
     }
   }
 
+  /** Wait before retrying (resuming from pos), or throw once retries are spent. */
+  private async backoff(e: unknown): Promise<void> {
+    void this.reader?.cancel().catch(() => {});
+    this.reader = null;
+    const delay = this.retryDelays[this.failures];
+    this.failures++;
+    if (delay === undefined) throw e instanceof Error ? e : new Error(String(e));
+    this.stats.retries++;
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(resolve, delay);
+      this.signal.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(t);
+          reject(new DOMException('aborted', 'AbortError'));
+        },
+        { once: true }
+      );
+    });
+  }
+
   private async open(): Promise<void> {
     const size = this.sizes[Math.min(this.n++, this.sizes.length - 1)];
     this.stats.requests++;
@@ -78,7 +135,13 @@ export class RangeStream {
       this.eof = true;
       return;
     }
-    if (!res.ok || !res.body) throw new Error(`gapless streaming: HTTP ${res.status}`);
+    if (retryable(res.status)) throw new Error(`gapless streaming: HTTP ${res.status}`);
+    if (!res.ok || !res.body) {
+      // Not worth retrying (404, 403...): fail now.
+      this.failures = this.retryDelays.length;
+      throw new Error(`gapless streaming: HTTP ${res.status}`);
+    }
+    this.rangeSupported = res.status === 206;
     if (res.status === 200) {
       // No Range support: the body is the whole file from byte 0.
       this.whole = true;

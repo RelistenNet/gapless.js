@@ -244,17 +244,23 @@ class WebCodecsDecoder implements FrameDecoder {
 
 // ---- WASM (mpg123) ----------------------------------------------------------
 
-interface MpegDecoderLike {
-  ready: Promise<void>;
-  reset(): Promise<void>;
-  free(): void;
-  decodeFrames(frames: Uint8Array[]): {
-    channelData: Float32Array[];
-    samplesDecoded: number;
-    errors: unknown[];
-  };
+interface MpegResult {
+  channelData: Float32Array[];
+  samplesDecoded: number;
 }
 
+interface MpegDecoderLike {
+  ready: Promise<void>;
+  reset(): Promise<void> | void;
+  free(): Promise<void> | void;
+  decodeFrames(frames: Uint8Array[]): MpegResult | Promise<MpegResult>;
+}
+
+/**
+ * mpg123 in WebAssembly. With a worker decoder (mpg123-decoder's
+ * MPEGDecoderWebWorker, the default where Worker exists) results come back
+ * asynchronously, in order; otherwise it decodes synchronously on this thread.
+ */
 class WasmDecoder implements FrameDecoder {
   readonly kind = 'wasm' as const;
   onOutput: (pcm: DecodedPcm) => void = () => {};
@@ -262,11 +268,14 @@ class WasmDecoder implements FrameDecoder {
   private dec: MpegDecoderLike;
   private readonly channels: number;
   private readonly spf: number;
-  /** Frames queued while the module compiles. */
   private queue: IndexedFrame[] = [];
+  private inFlight = 0;
   private ready = false;
+  /** Bumped by reset(): results of older batches are dropped. */
   private generation = 0;
-  /** Milliseconds spent in decodeFrames (main-thread cost). */
+  /** The last batch handed to the decoder (flush waits for it). */
+  private last: Promise<void> = Promise.resolve();
+  /** Milliseconds this thread spent decoding (sync) or handling results (worker). */
   busyMs = 0;
   readonly tailExtra = 0;
 
@@ -281,12 +290,22 @@ class WasmDecoder implements FrameDecoder {
   }
 
   get pending(): number {
-    return this.queue.length;
+    return this.queue.length + this.inFlight;
   }
 
   decode(frames: IndexedFrame[]): void {
     this.queue.push(...frames);
     if (this.ready) this.drain();
+  }
+
+  private emit(gen: number, first: number, r: MpegResult): void {
+    if (gen !== this.generation || r.samplesDecoded <= 0) return;
+    const t0 = performance.now();
+    // Results may be views into WASM memory, or transferred arrays: copy.
+    const chans = r.channelData.slice(0, this.channels).map((c) => c.slice(0, r.samplesDecoded));
+    while (chans.length < this.channels) chans.push(chans[0].slice());
+    this.busyMs += performance.now() - t0;
+    this.onOutput({ rawStart: first * this.spf, channels: chans });
   }
 
   private drain(): void {
@@ -296,14 +315,27 @@ class WasmDecoder implements FrameDecoder {
       while (n < this.queue.length && n < 64 && this.queue[n].index === this.queue[n - 1].index + 1)
         n++;
       const batch = this.queue.splice(0, n);
+      const gen = this.generation;
+      const first = batch[0].index;
       const t0 = performance.now();
       const r = this.dec.decodeFrames(batch.map((f) => f.data));
       this.busyMs += performance.now() - t0;
-      // decodeFrames returns views into WASM memory on some builds: copy.
-      const chans = r.channelData.slice(0, this.channels).map((c) => c.slice(0, r.samplesDecoded));
-      while (chans.length < this.channels) chans.push(chans[0].slice());
-      if (r.samplesDecoded > 0) {
-        this.onOutput({ rawStart: batch[0].index * this.spf, channels: chans });
+      if (r instanceof Promise) {
+        this.inFlight += batch.length;
+        const prev = this.last;
+        this.last = r.then(
+          async (res) => {
+            await prev;
+            this.inFlight -= batch.length;
+            this.emit(gen, first, res);
+          },
+          (e: unknown) => {
+            this.inFlight -= batch.length;
+            if (gen === this.generation) this.onError(e instanceof Error ? e : new Error(String(e)));
+          }
+        );
+      } else {
+        this.emit(gen, first, r);
       }
     }
   }
@@ -311,37 +343,81 @@ class WasmDecoder implements FrameDecoder {
   async flush(): Promise<void> {
     if (!this.ready) await this.dec.ready;
     this.drain();
+    await this.last;
   }
 
   async reset(): Promise<void> {
     this.queue = [];
-    const gen = ++this.generation;
+    this.generation++;
+    this.inFlight = 0;
+    this.last = Promise.resolve();
     await this.dec.reset();
-    if (gen !== this.generation) return;
   }
 
   close(): void {
     this.queue = [];
-    this.dec.free();
+    this.generation++;
+    void Promise.resolve(this.dec.free()).catch(() => {});
   }
 }
 
+type Mpg123Module = {
+  MPEGDecoder: new (o: { enableGapless: boolean }) => MpegDecoderLike;
+  MPEGDecoderWebWorker: new (o: { enableGapless: boolean }) => MpegDecoderLike;
+};
+
+let _mpg123: Promise<Mpg123Module> | null = null;
 /**
- * Create a decoder. 'webcodecs' must be supported (see webCodecsSupportsMp3);
- * 'wasm' loads mpg123-decoder on demand (a separate chunk for bundlers).
+ * Load mpg123-decoder, once. Queue calls this at construction in STREAMING
+ * mode where WebCodecs can't decode MP3, so a first play doesn't wait for it.
+ */
+export function loadWasmDecoder(): Promise<Mpg123Module> {
+  _mpg123 ??= import('mpg123-decoder') as unknown as Promise<Mpg123Module>;
+  return _mpg123;
+}
+
+const _webCodecsSupport = new Map<string, Promise<boolean>>();
+/** webCodecsSupportsMp3, asked once per rate and channel count. */
+export function webCodecsSupportsMp3Cached(sampleRate: number, channels: number): Promise<boolean> {
+  const k = `${sampleRate}/${channels}`;
+  let p = _webCodecsSupport.get(k);
+  if (!p) {
+    p = webCodecsSupportsMp3(sampleRate, channels);
+    _webCodecsSupport.set(k, p);
+  }
+  return p;
+}
+
+/**
+ * Get decoders ready before the first play: ask WebCodecs about the common
+ * MP3 formats, and load the WASM decoder if WebCodecs can't do them.
+ */
+export async function prewarmDecoders(): Promise<void> {
+  const ok = await Promise.all([
+    webCodecsSupportsMp3Cached(44100, 2),
+    webCodecsSupportsMp3Cached(48000, 2),
+  ]);
+  if (!ok.every(Boolean)) await loadWasmDecoder();
+}
+
+/**
+ * Create a decoder. 'webcodecs' must be supported (see webCodecsSupportsMp3).
+ * 'wasm' decodes in a worker where possible (`worker: false` keeps it on
+ * this thread).
  */
 export async function createDecoder(
   kind: DecoderKind,
   sampleRate: number,
   channels: number,
-  samplesPerFrame: number
+  samplesPerFrame: number,
+  opts: { worker?: boolean } = {}
 ): Promise<FrameDecoder> {
   if (kind === 'webcodecs') return new WebCodecsDecoder(sampleRate, channels, samplesPerFrame);
-  const mod = (await import('mpg123-decoder')) as unknown as {
-    MPEGDecoder: new (o: { enableGapless: boolean }) => MpegDecoderLike;
-  };
+  const mod = await loadWasmDecoder();
+  const useWorker = (opts.worker ?? true) && typeof Worker !== 'undefined';
   // Trimming (LAME delay/padding) is ours, so it also works after a seek.
-  const dec = new mod.MPEGDecoder({ enableGapless: false });
+  const Ctor = useWorker ? mod.MPEGDecoderWebWorker : mod.MPEGDecoder;
+  const dec = new Ctor({ enableGapless: false });
   await dec.ready;
   return new WasmDecoder(dec, channels, samplesPerFrame);
 }

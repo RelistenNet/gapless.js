@@ -1,0 +1,335 @@
+// ---------------------------------------------------------------------------
+// TrackSource — one sequential download per track, feeding both the frame
+// index and the decoder.
+//
+// The file is fetched once, in order, from its first byte (big ID3 tags are
+// skipped with a Range request). Every frame is indexed as it arrives (byte
+// offset), and its bytes are kept in a capped cache, so playback reads frames
+// from memory and a seek into the downloaded part is exact and needs no
+// network. Frames evicted from the cache (only in files bigger than the cap)
+// are fetched again by exact offset. A seek past the download falls back to
+// the Xing TOC and its own Range request (see StreamingTrack).
+// ---------------------------------------------------------------------------
+
+import { FrameSplitter, findFrameSync, id3v2Size, parseStreamStart } from './mp3';
+import type { StreamInfo } from './mp3';
+import { RangeStream } from './RangeStream';
+import type { FetchStats } from './RangeStream';
+
+/** Why streaming can't play this file; the track falls back to HYBRID. */
+export class StreamingUnsupportedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'StreamingUnsupportedError';
+  }
+}
+
+const HEAD_RANGE = 64 * 1024;
+const DOWNLOAD_RANGE = 1024 * 1024;
+/** Default compressed-byte cache: ~23 min at 190 kbit/s. */
+export const DEFAULT_CACHE_BYTES = 32 * 1024 * 1024;
+
+/** Byte offsets of every frame from the first, as far as the download has got. */
+export class FrameIndex {
+  private off = new Float64Array(4096);
+  private len = new Uint32Array(4096);
+  count = 0;
+  /** Byte offset just past the last indexed frame (where frame `count` starts). */
+  nextOffset = -1;
+  at(i: number): number {
+    return this.off[i];
+  }
+  length(i: number): number {
+    return this.len[i];
+  }
+  /** Record a frame if it is the next one; ignore it otherwise. */
+  add(offset: number, length: number): boolean {
+    if (offset !== this.nextOffset) return false;
+    if (this.count >= this.off.length) {
+      const o = new Float64Array(this.off.length * 2);
+      o.set(this.off);
+      this.off = o;
+      const l = new Uint32Array(this.len.length * 2);
+      l.set(this.len);
+      this.len = l;
+    }
+    this.off[this.count] = offset;
+    this.len[this.count] = length;
+    this.count++;
+    this.nextOffset = offset + length;
+    return true;
+  }
+  /** Index of the frame starting at byte `offset`, or -1. */
+  find(offset: number): number {
+    let lo = 0;
+    let hi = this.count - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const v = this.off[mid];
+      if (v === offset) return mid;
+      if (v < offset) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return -1;
+  }
+}
+
+export interface TrackSourceOptions {
+  url: string;
+  onDebug?: (msg: string) => void;
+  /** Most compressed bytes kept in memory. */
+  cacheBytes?: number;
+  retryDelays?: number[];
+}
+
+export class TrackSource {
+  readonly url: string;
+  info: StreamInfo | null = null;
+  readonly index = new FrameIndex();
+  /** The download reached the end of the file. */
+  complete = false;
+  /** The download failed for good (after retries). */
+  error: Error | null = null;
+  readonly fetch: FetchStats = { bytes: 0, requests: 0, retries: 0 };
+  /** Compressed bytes held. */
+  cachedBytes = 0;
+  /** Frames before this have been evicted from the cache (still indexed). */
+  evictedBefore = 0;
+  /** Download at most up to this frame for now (a preloading track needs only its start). */
+  private limitFrame = Infinity;
+  private readonly cap: number;
+  private readonly debug: (msg: string) => void;
+  private readonly retryDelays: number[] | undefined;
+  private data: (Uint8Array | null)[] = [];
+  private readonly abort = new AbortController();
+  private opening: Promise<StreamInfo> | null = null;
+  private stream: RangeStream | null = null;
+  private splitter: FrameSplitter | null = null;
+  private head: Uint8Array | null = null;
+  private downloading = false;
+  private waiters: (() => void)[] = [];
+  /** The frame playback is reading: eviction keeps everything from here on. */
+  private readFrame = 0;
+  private destroyed = false;
+
+  constructor(o: TrackSourceOptions) {
+    this.url = o.url;
+    this.cap = o.cacheBytes ?? 32 * 1024 * 1024;
+    this.debug = o.onDebug ?? (() => {});
+    this.retryDelays = o.retryDelays;
+  }
+
+  /** Fetch and parse the start of the file. Throws StreamingUnsupportedError if streaming can't play it. */
+  open(): Promise<StreamInfo> {
+    this.opening ??= this.readHead();
+    return this.opening;
+  }
+
+  private newStream(start: number): RangeStream {
+    return new RangeStream(
+      this.url,
+      start,
+      this.abort.signal,
+      this.fetch,
+      [HEAD_RANGE, 256 * 1024, DOWNLOAD_RANGE],
+      this.retryDelays
+    );
+  }
+
+  private async readHead(): Promise<StreamInfo> {
+    let start = 0;
+    let head: Uint8Array = new Uint8Array(0);
+    let stream = this.newStream(0);
+    for (;;) {
+      let v: Uint8Array | null;
+      try {
+        v = await stream.read();
+      } catch (e) {
+        // A network or CORS failure on the probe: let HYBRID try (the element
+        // can play without CORS; only its Web Audio side needs it).
+        throw new StreamingUnsupportedError(`range probe failed: ${(e as Error).message}`);
+      }
+      if (stream.rangeSupported === false) {
+        stream.cancel();
+        throw new StreamingUnsupportedError('server ignores Range requests');
+      }
+      if (v) {
+        const n = new Uint8Array(head.length + v.length);
+        n.set(head);
+        n.set(v, head.length);
+        head = n;
+      }
+      // A big ID3 tag (cover art): don't download it, skip to the audio.
+      if (start === 0 && head.length >= 10) {
+        const id3 = id3v2Size(head);
+        if (id3 > HEAD_RANGE) {
+          stream.cancel();
+          this.debug(`streaming: skipping ${id3} bytes of ID3v2`);
+          start = id3;
+          head = new Uint8Array(0);
+          stream = this.newStream(id3);
+          continue;
+        }
+      }
+      let info: StreamInfo | null;
+      try {
+        info = start ? this.parseAfterId3(head, start) : parseStreamStart(head);
+      } catch (e) {
+        stream.cancel();
+        throw new StreamingUnsupportedError((e as Error).message);
+      }
+      if (info) {
+        if (info.header.layer !== 3) {
+          stream.cancel();
+          throw new StreamingUnsupportedError(`MPEG layer ${info.header.layer}, not MP3`);
+        }
+        this.info = info;
+        this.index.nextOffset = info.audioOffset;
+        // The rest of this response is the start of the audio: keep reading it.
+        this.head = head.subarray(info.audioOffset - start);
+        this.stream = stream;
+        this.splitter = new FrameSplitter(info.audioOffset, info.header, true);
+        this.debug(
+          `streaming: ${info.sampleRate} Hz ${info.channels} ch, ${info.totalFrames} frames, ` +
+            `trim ${info.startTrim}/${info.endTrim}, ${info.xing?.encoder ?? 'no LAME tag'}`
+        );
+        return info;
+      }
+      if (!v) throw new StreamingUnsupportedError('file ended before the first MP3 frame');
+      if (head.length > 512 * 1024) throw new StreamingUnsupportedError('no MP3 frame found');
+    }
+  }
+
+  private parseAfterId3(head: Uint8Array, start: number): StreamInfo | null {
+    const first = findFrameSync(head, 0, 2, head.length < 8192);
+    if (first < 0) {
+      if (head.length > 256 * 1024) throw new Error('no MP3 frame after the ID3 tag');
+      return null;
+    }
+    const info = parseStreamStart(head.subarray(first));
+    if (!info) return null;
+    const shift = start + first;
+    return {
+      ...info,
+      firstFrameOffset: info.firstFrameOffset + shift,
+      audioOffset: info.audioOffset + shift,
+    };
+  }
+
+  /** Let the download go up to `frame` for now (Infinity: the whole file), and start it if needed. */
+  allowUpTo(frame: number): void {
+    this.limitFrame = frame;
+    this.wakeDownload();
+    if (!this.downloading && !this.complete && !this.error && this.info) void this.download();
+  }
+
+  /** Playback has got to `frame`: older frames may be evicted when the cache is full. */
+  setReadFrame(frame: number): void {
+    this.readFrame = frame;
+    this.wakeDownload();
+  }
+
+  private downloadWake: (() => void) | null = null;
+  private wakeDownload(): void {
+    const w = this.downloadWake;
+    this.downloadWake = null;
+    w?.();
+  }
+
+  private async download(): Promise<void> {
+    if (!this.info || !this.stream || !this.splitter) return;
+    this.downloading = true;
+    const stream = this.stream;
+    const splitter = this.splitter;
+    try {
+      for (;;) {
+        if (this.destroyed) return;
+        // Hold off while past the allowed frame, or while the cache is full of
+        // frames playback hasn't read yet.
+        while (
+          !this.destroyed &&
+          (this.index.count > this.limitFrame || !this.makeRoom())
+        ) {
+          await new Promise<void>((resolve) => {
+            this.downloadWake = resolve;
+          });
+        }
+        if (this.destroyed) return;
+        let v: Uint8Array | null;
+        if (this.head) {
+          v = this.head;
+          this.head = null;
+        } else {
+          v = await stream.read();
+        }
+        const frames = splitter.push(v ?? new Uint8Array(0), v === null);
+        for (const f of frames) {
+          if (this.index.add(f.offset, f.data.length)) {
+            this.data.push(f.data);
+            this.cachedBytes += f.data.length;
+          }
+        }
+        if (frames.length || v === null) this.notify();
+        if (v === null) {
+          this.complete = true;
+          this.debug(`streaming: downloaded all ${this.index.count} frames`);
+          this.notify();
+          return;
+        }
+      }
+    } catch (e) {
+      if (this.destroyed) return;
+      this.error = e instanceof Error ? e : new Error(String(e));
+      this.debug(`streaming: download failed: ${this.error.message}`);
+      this.notify();
+    } finally {
+      this.downloading = false;
+    }
+  }
+
+  /** Evict read frames until the cache is under its cap; false if it can't be. */
+  private makeRoom(): boolean {
+    if (this.cachedBytes < this.cap) return true;
+    // Keep a few seconds behind the read point (a short seek back is free).
+    const keepFrom = Math.max(0, this.readFrame - 200);
+    while (this.cachedBytes >= this.cap && this.evictedBefore < keepFrom) {
+      const d = this.data[this.evictedBefore];
+      if (d) this.cachedBytes -= d.length;
+      this.data[this.evictedBefore] = null;
+      this.evictedBefore++;
+    }
+    return this.cachedBytes < this.cap;
+  }
+
+  private notify(): void {
+    const w = this.waiters;
+    this.waiters = [];
+    for (const f of w) f();
+  }
+
+  /** Bytes of frame `i`, if downloaded and still cached. */
+  frame(i: number): Uint8Array | null {
+    return i < this.index.count ? (this.data[i] ?? null) : null;
+  }
+
+  /** Resolve once frame `i` is indexed, the download is complete, or it failed. */
+  waitFor(i: number): Promise<void> {
+    if (i < this.index.count || this.complete || this.error) return Promise.resolve();
+    return new Promise((resolve) => this.waiters.push(resolve));
+  }
+
+  /** Bytes downloaded so far (file offset of the end of the indexed frames). */
+  get downloadedTo(): number {
+    return this.index.nextOffset;
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    this.abort.abort();
+    this.stream?.cancel();
+    this.data = [];
+    this.cachedBytes = 0;
+    this.wakeDownload();
+    this.notify();
+  }
+}

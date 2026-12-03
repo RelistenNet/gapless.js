@@ -204,3 +204,55 @@ export class TailHoldback {
     return this.heldLen;
   }
 }
+
+/** How far past the download (bytes) a seek still waits for it rather than jumping ahead. */
+export const SEEK_WAIT_BYTES = 512 * 1024;
+
+export type StartPlan =
+  | { mode: 'cache'; frame: number; keepFrom: number }
+  | { mode: 'estimate'; byte: number; keepFrom: number };
+
+/**
+ * Where a run starting at file time `t` reads from. Within the download (or
+ * just past it) frames come from the source's cache by index: exact. Further
+ * ahead, the Xing TOC estimates a byte to fetch from, and the position is an
+ * estimate until the download catches up.
+ */
+export function planStart(
+  info: StreamInfo,
+  t: number,
+  download: { count: number; downloadedTo: number; complete: boolean }
+): StartPlan {
+  const target = rawAt(info, Math.max(0, t));
+  if (t <= 0) return { mode: 'cache', frame: 0, keepFrom: info.startTrim };
+  const frame = Math.floor(target / info.samplesPerFrame);
+  const cache: StartPlan = {
+    mode: 'cache',
+    frame: Math.max(0, frame - SEEK_PREROLL_FRAMES),
+    keepFrom: target,
+  };
+  if (frame < download.count || download.complete) return cache;
+  const x = info.xing;
+  if (!x?.toc || !x.bytes || info.totalSamples === null) return cache;
+  const dur = info.totalSamples / info.sampleRate;
+  const byte = info.firstFrameOffset + tocByteFor(x.toc, x.bytes, Math.min(1, t / dur));
+  if (byte < download.downloadedTo + SEEK_WAIT_BYTES) return cache;
+  return { mode: 'estimate', byte, keepFrom: target };
+}
+
+/**
+ * Output samples (at `outRate`) a run keeping raw samples [keepFrom, keepTo)
+ * will produce, given the stream's own end; null if the frame count is
+ * unknown.
+ */
+export function expectedOutput(
+  info: StreamInfo,
+  keepFrom: number,
+  keepTo: number,
+  outRate: number
+): number | null {
+  const end = Math.min(keepTo, rawEnd(info));
+  if (!isFinite(end)) return null;
+  const n = Math.max(0, end - keepFrom);
+  return Math.ceil((n * outRate) / info.sampleRate);
+}

@@ -9,8 +9,11 @@ export type PlaybackType = 'HTML5' | 'WEBAUDIO';
  * - `'HYBRID'` (default): Starts with HTML5 audio, then switches to Web Audio after decode. Best for remote files.
  * - `'HTML5_ONLY'`: Uses HTML5 audio exclusively. Gapless playback is not available.
  * - `'WEBAUDIO_ONLY'`: Uses Web Audio API exclusively. Audio must fully buffer before playing — only use for very small or local files.
+ * - `'STREAMING'` (experimental, MP3 only): decodes as it downloads and plays on Web Audio
+ *   from the first sample, no <audio> element and no full decode. Plays at rate 1 only.
+ *   A file it can't stream (not MP3, no Range support, no CORS, no decoder) plays HYBRID.
  */
-export type PlaybackMethod = 'HYBRID' | 'HTML5_ONLY' | 'WEBAUDIO_ONLY';
+export type PlaybackMethod = 'HYBRID' | 'HTML5_ONLY' | 'WEBAUDIO_ONLY' | 'STREAMING';
 
 export type WebAudioLoadingState = 'NONE' | 'LOADING' | 'LOADED' | 'ERROR';
 
@@ -48,8 +51,29 @@ export interface GaplessOptions {
    * - `'HYBRID'` (default): Starts with HTML5 audio, switches to Web Audio after decode. Best for remote files.
    * - `'HTML5_ONLY'`: HTML5 audio only. Gapless playback is not available.
    * - `'WEBAUDIO_ONLY'`: Web Audio API only. Audio must fully buffer before playing.
+   * - `'STREAMING'` (experimental, MP3 only): decode while downloading, Web Audio from the
+   *   first sample. Playback rate stays 1 (setPlaybackRate is ignored). Files it can't
+   *   stream fall back to HYBRID.
    */
   playbackMethod?: PlaybackMethod;
+  /**
+   * STREAMING: the current track ran out of audio and is waiting for the
+   * network (true), or resumed (false).
+   */
+  onBuffering?: (buffering: boolean, info: TrackInfo) => void;
+  /** STREAMING tuning (experimental). */
+  streaming?: {
+    /** 'auto' (WebCodecs where it decodes MP3, else WASM), 'webcodecs' or 'wasm'. */
+    decoder?: 'auto' | 'webcodecs' | 'wasm';
+    /** Seconds decoded before a track starts playing. Default 1. */
+    startSec?: number;
+    /** Seconds decoded before playback resumes after running out. Default 2.5. */
+    rebufferSec?: number;
+    /** Compressed bytes kept per track. Default 32 MB. */
+    cacheBytes?: number;
+    /** Instrumentation: every chunk scheduled (context frame, frames). */
+    onChunkScheduled?: (startFrame: number, frames: number) => void;
+  };
   /** Per-track metadata (aligned to the tracks array by index). */
   trackMetadata?: TrackMetadata[];
   /** Initial volume, 0.0–1.0. Defaults to 1. */
@@ -174,4 +198,20 @@ export interface TrackInfo {
   playbackRate: number;
   /** Current xstate machine state for this track (e.g. 'idle', 'html5', 'webaudio'). */
   machineState: string;
+  /** STREAMING mode only: the streaming path's state for this track. */
+  streaming?: StreamingTrackInfo;
+}
+
+/** State of a track on the STREAMING path. */
+export interface StreamingTrackInfo {
+  /** False once the track fell back to HYBRID. */
+  active: boolean;
+  /** Waiting for the network (the audio ran out). */
+  buffering: boolean;
+  /** currentTime is exact (false right after a seek past the download, until it catches up). */
+  positionExact: boolean;
+  /** The file has a LAME tag, so its joins are sample-exact (false: a small gap or overlap). */
+  gaplessExact: boolean;
+  /** 'webcodecs' or 'wasm', once known. */
+  decoder: string | null;
 }
