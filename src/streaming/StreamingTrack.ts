@@ -22,7 +22,7 @@ import { RangeStream } from './RangeStream';
 import type { FetchStats } from './RangeStream';
 import { createDecoder, webCodecsSupportsMp3Cached } from './decoders';
 import type { DecoderKind, FrameDecoder, DecodedPcm, IndexedFrame } from './decoders';
-import { StreamResampler } from './resampler';
+import { RESAMPLER_HALF, StreamResampler } from './resampler';
 import {
   keepSlice,
   TailHoldback,
@@ -333,7 +333,14 @@ export class StreamingTrack {
     const info = this.info;
     const { L, M } = this.ratio();
     const s = info.startTrim;
-    r.feedFrom = s + Math.floor((r.keepFrom - s) / M) * M;
+    // Feed from a grid point (whole multiples of M input samples from the
+    // file's first kept sample, so outputs land where a play from the start
+    // puts them) at least the resampler's half-kernel before keepFrom: the
+    // first kept output then has real history, as it had when the previous
+    // clip played up to here, instead of the resampler's zero pre-roll.
+    // (At the file's start there is no earlier audio: s itself.)
+    const history = L === M ? 0 : RESAMPLER_HALF;
+    r.feedFrom = s + Math.max(0, Math.floor((r.keepFrom - history - s) / M)) * M;
     r.dropOut = Math.ceil(((r.keepFrom - r.feedFrom) * L) / M);
     const clip = isFinite(r.keepTo) && r.keepTo + r.timeShift < rawEnd(info);
     r.outLimit = clip ? Math.ceil(((r.keepTo - r.feedFrom) * L) / M) - r.dropOut : null;
@@ -537,6 +544,12 @@ export class StreamingTrack {
       const d = await createDecoder(kind, info.sampleRate, info.channels, info.samplesPerFrame, {
         worker: this.wasmWorker,
       });
+      // Destroyed (unloaded, skipped) while it was starting: nothing else will
+      // close it, and its worker and WASM memory would stay alive.
+      if (this.destroyed) {
+        d.close();
+        return d;
+      }
       this.decoder = d;
       return d;
     })();

@@ -27,7 +27,8 @@ function besselI0(x: number): number {
 }
 
 /** Half-width of the kernel, in input samples (taps = 2 * HALF). */
-const HALF = 32;
+export const RESAMPLER_HALF = 32;
+const HALF = RESAMPLER_HALF;
 const KAISER_BETA = 8.6;
 
 /**

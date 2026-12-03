@@ -15,7 +15,8 @@ vi.mock('../../src/streaming/decoders', () => {
     pending = 0;
     decode(frames: IndexedFrame[]): void {
       for (const f of frames) {
-        const ch = new Float32Array(1152).fill(f.index);
+        const fill = (globalThis as { __fakeFill?: number }).__fakeFill;
+        const ch = new Float32Array(1152).fill(fill ?? f.index);
         this.onOutput({ rawStart: f.index * 1152, channels: [ch, ch.slice()] });
       }
     }
@@ -25,7 +26,7 @@ vi.mock('../../src/streaming/decoders', () => {
     reset(): Promise<void> {
       return Promise.resolve();
     }
-    close(): void {}
+    close = vi.fn();
   }
   return {
     createDecoder: vi.fn(async () => new FakeDecoder()),
@@ -298,6 +299,56 @@ describe('StreamingTrack', () => {
         throw new Error(`jump from frame ${samples[i - 1]} to ${samples[i]} at sample ${i}`);
     }
     expect(b.events.some((e) => e.startsWith('error') || e === 'stall:true')).toBe(false);
+  });
+
+  it('starts a resampled run with real history: no transient at a clip join', async () => {
+    // A 44.1 kHz file on a 48 kHz context, constant input: a run starting
+    // exactly at 1 s must not feed the resampler zeros as the history before
+    // its first output, or the join of two clips there dips.
+    const c = ctx();
+    const rate = c.sampleRate;
+    c.sampleRate = 48000;
+    (globalThis as { __fakeFill?: number }).__fakeFill = 1;
+    try {
+      const file = mp3(400);
+      serve(file);
+      const { t, events } = setup(file);
+      await t.prepare(1, null, { exact: true });
+      await vi.waitFor(() => expect(events).toContain('ready'));
+      t.play(null);
+      const first = nodes(c).find((n) => n.start.mock.calls.length)!;
+      const out = (
+        first.buffer as unknown as { getChannelData(i: number): Float32Array }
+      ).getChannelData(0);
+      let worst = 0;
+      for (let i = 0; i < 2000; i++) worst = Math.max(worst, Math.abs(out[i] - 1));
+      expect(worst).toBeLessThan(0.005);
+    } finally {
+      c.sampleRate = rate;
+      delete (globalThis as { __fakeFill?: number }).__fakeFill;
+    }
+  });
+
+  it('closes a decoder that finishes starting after the track was destroyed', async () => {
+    const decoders = await import('../../src/streaming/decoders');
+    let finish!: () => void;
+    const gate = new Promise<void>((r) => (finish = r));
+    const made: { close: ReturnType<typeof vi.fn> }[] = [];
+    vi.mocked(decoders.createDecoder).mockImplementationOnce(async (...args) => {
+      await gate;
+      const d = await vi.mocked(decoders.createDecoder).getMockImplementation()!(...args);
+      made.push(d as unknown as { close: ReturnType<typeof vi.fn> });
+      return d;
+    });
+    const file = mp3(400);
+    serve(file);
+    const { t } = setup(file);
+    void t.prepare(0, null);
+    await new Promise((r) => setTimeout(r, 20)); // waiting on the decoder
+    t.destroy();
+    finish();
+    await vi.waitFor(() => expect(made).toHaveLength(1));
+    await vi.waitFor(() => expect(made[0].close).toHaveBeenCalled());
   });
 
   it('reports a failed download as an error', async () => {
