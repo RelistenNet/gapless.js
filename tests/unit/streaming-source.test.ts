@@ -37,9 +37,17 @@ function xing(frames: number, bytes: number): Uint8Array {
   return f;
 }
 
-function mp3(nFrames: number, id3 = 0): Uint8Array {
-  const frames = Array.from({ length: nFrames }, (_, i) => frame(1 + (i % 250)));
-  const x = xing(nFrames, 417 * (nFrames + 1));
+function mp3(
+  nFrames: number,
+  id3 = 0,
+  opts: { noXing?: boolean; garbageAfter?: { frame: number; bytes: number } } = {}
+): Uint8Array {
+  const frames: Uint8Array[] = Array.from({ length: nFrames }, (_, i) => frame(1 + (i % 250)));
+  if (opts.garbageAfter) {
+    // Bytes that aren't a frame, between two frames (junk, an embedded tag).
+    frames.splice(opts.garbageAfter.frame, 0, new Uint8Array(opts.garbageAfter.bytes).fill(0x55));
+  }
+  const x = opts.noXing ? new Uint8Array(0) : xing(nFrames, 417 * (nFrames + 1));
   const tag = new Uint8Array(id3);
   if (id3) {
     const size = id3 - 10;
@@ -218,6 +226,34 @@ describe('TrackSource', () => {
     src.setReadFrame(15000, reader);
     await vi.waitFor(() => expect(src.index.count).toBeGreaterThan(15000));
     expect(src.frame(15000)).not.toBeNull();
+  });
+
+  it('learns the duration of a file without a Xing frame count once it has it all', async () => {
+    serve(mp3(400, 0, { noXing: true }));
+    const src = new TrackSource({ url: 'x' });
+    const info = await src.open();
+    expect(info.totalFrames).toBeNull();
+    expect(info.totalSamples).toBeNull();
+    const told = vi.fn();
+    src.onInfoChange({}, told);
+    src.allowUpTo(Infinity);
+    await vi.waitFor(() => expect(src.complete).toBe(true));
+    expect(info.totalFrames).toBe(400);
+    expect(info.totalSamples).toBe(400 * 1152 - info.startTrim - info.endTrim);
+    await vi.waitFor(() => expect(told).toHaveBeenCalledTimes(1));
+  });
+
+  it('indexes past junk between frames instead of stopping there', async () => {
+    // 10 bytes that aren't a frame after frame 100: the splitter resyncs,
+    // and the index must take the frames after the gap, not end the file.
+    serve(mp3(400, 0, { garbageAfter: { frame: 100, bytes: 10 } }));
+    const src = new TrackSource({ url: 'x' });
+    await src.open();
+    src.allowUpTo(Infinity);
+    await vi.waitFor(() => expect(src.complete).toBe(true));
+    expect(src.index.count).toBe(400);
+    expect(src.index.at(100)).toBe(src.index.at(99) + 417 + 10);
+    expect(src.index.at(101)).toBe(src.index.at(100) + 417);
   });
 
   it('refuses what it cannot stream', async () => {

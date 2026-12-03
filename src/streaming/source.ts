@@ -42,9 +42,13 @@ export class FrameIndex {
   length(i: number): number {
     return this.len[i];
   }
-  /** Record a frame if it is the next one; ignore it otherwise. */
+  /**
+   * Record a frame if it is the next one, or the next after bytes that
+   * aren't frames (junk, a tag between frames: the splitter resyncs past
+   * them). One overlapping what is already indexed is ignored.
+   */
   add(offset: number, length: number): boolean {
-    if (offset !== this.nextOffset) return false;
+    if (this.nextOffset < 0 || offset < this.nextOffset) return false;
     if (this.count >= this.off.length) {
       const o = new Float64Array(this.off.length * 2);
       o.set(this.off);
@@ -102,6 +106,7 @@ export class TrackSource {
    */
   private limits = new Map<object, number>();
   private reads = new Map<object, number>();
+  private infoWatchers = new Map<object, () => void>();
   private get limitFrame(): number {
     return this.limits.size ? Math.max(...this.limits.values()) : Infinity;
   }
@@ -251,10 +256,37 @@ export class TrackSource {
     if (this.reads.delete(reader)) this.wakeDownload();
   }
 
+  /**
+   * Call `cb` when this source learns something about the file it didn't
+   * know (its length, for a file without a Xing frame count).
+   */
+  onInfoChange(reader: object, cb: () => void): void {
+    this.infoWatchers.set(reader, cb);
+  }
+
+  /** A file without a Xing frame count: its totals, once all of it is indexed. */
+  private learnTotals(): void {
+    const info = this.info;
+    if (!info || info.totalFrames !== null) return;
+    info.totalFrames = this.index.count;
+    info.totalSamples = Math.max(
+      0,
+      this.index.count * info.samplesPerFrame - info.startTrim - info.endTrim
+    );
+    this.debug(
+      `streaming: ${info.totalFrames} frames: ${(info.totalSamples / info.sampleRate).toFixed(2)} s`
+    );
+    const watchers = [...this.infoWatchers.values()];
+    queueMicrotask(() => {
+      for (const cb of watchers) cb();
+    });
+  }
+
   /** `reader` is done with this source. */
   release(reader: object): void {
     this.limits.delete(reader);
     this.reads.delete(reader);
+    this.infoWatchers.delete(reader);
     this.wakeDownload();
   }
 
@@ -295,6 +327,11 @@ export class TrackSource {
         }
         const frames = splitter.push(v ?? new Uint8Array(0), v === null);
         for (const f of frames) {
+          const gap = f.offset - this.index.nextOffset;
+          if (gap > 0)
+            this.debug(
+              `streaming: skipped ${gap} bytes that aren't frames at ${this.index.nextOffset}`
+            );
           if (this.index.add(f.offset, f.data.length)) {
             this.data.push(f.data);
             this.cachedBytes += f.data.length;
@@ -304,6 +341,7 @@ export class TrackSource {
         if (v === null) {
           this.complete = true;
           this.debug(`streaming: downloaded all ${this.index.count} frames`);
+          this.learnTotals();
           this.notify();
           return;
         }

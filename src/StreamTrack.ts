@@ -84,6 +84,11 @@ export class StreamTrack extends Track {
       cacheBytes: this._streamOpts.cacheBytes,
       onDebug: (m) => this._q.onDebug(`[${this.key}] ${m}`),
     });
+    // A file without a Xing frame count: its duration is known once it has
+    // all downloaded. Report it, even while paused.
+    this._source.onInfoChange(this, () => {
+      if (!this._fallback) this._q.onProgress(this, this.toInfo());
+    });
     this._engine = new StreamingTrack({
       source: this._source,
       ctx,
