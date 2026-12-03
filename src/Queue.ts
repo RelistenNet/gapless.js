@@ -481,7 +481,7 @@ export class Queue implements TrackQueueRef {
     normalizeClip(options.start, options.end);
     assertCrossfade(options.crossfade);
     const metadata = options.metadata ?? ({} as TrackMetadata);
-    const track = new Track({
+    const track = this._newTrack({
       trackUrl: url,
       queue: this,
       key: options.key ?? this._newKey(),

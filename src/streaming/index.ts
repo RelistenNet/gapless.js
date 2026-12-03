@@ -11,12 +11,7 @@ export type {
 } from './StreamingTrack';
 export { TrackSource, FrameIndex, StreamingUnsupportedError } from './source';
 export { RangeStream } from './RangeStream';
-export {
-  webCodecsSupportsMp3,
-  createDecoder,
-  prewarmDecoders,
-  loadWasmDecoder,
-} from './decoders';
+export { webCodecsSupportsMp3, createDecoder, prewarmDecoders, loadWasmDecoder } from './decoders';
 export type { DecoderKind, FrameDecoder, DecodedPcm, IndexedFrame } from './decoders';
 export { StreamResampler } from './resampler';
 export * from './mp3';

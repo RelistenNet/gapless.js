@@ -114,7 +114,7 @@ export class TrackSource {
 
   constructor(o: TrackSourceOptions) {
     this.url = o.url;
-    this.cap = o.cacheBytes ?? 32 * 1024 * 1024;
+    this.cap = o.cacheBytes ?? DEFAULT_CACHE_BYTES;
     this.debug = o.onDebug ?? (() => {});
     this.retryDelays = o.retryDelays;
   }
@@ -246,9 +246,11 @@ export class TrackSource {
         if (this.destroyed) return;
         // Hold off while past the allowed frame, or while the cache is full of
         // frames playback hasn't read yet.
+        // (Frames playback is about to read are always fetched.)
         while (
           !this.destroyed &&
-          (this.index.count > this.limitFrame || !this.makeRoom())
+          (this.index.count > this.limitFrame ||
+            (!this.makeRoom() && this.index.count > this.readFrame + 64))
         ) {
           await new Promise<void>((resolve) => {
             this.downloadWake = resolve;

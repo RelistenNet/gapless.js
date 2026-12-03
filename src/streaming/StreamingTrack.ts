@@ -362,7 +362,8 @@ export class StreamingTrack {
     if (r.cancelled || r.pausedAt === null || r.startAt === undefined) return;
     if (!this.isBuffered(r)) return;
     let at = r.startAt;
-    const soonest = Math.ceil(this.ctx.currentTime * this.rate) + Math.round(this.leadSec * this.rate);
+    const soonest =
+      Math.ceil(this.ctx.currentTime * this.rate) + Math.round(this.leadSec * this.rate);
     if (at !== null && at < soonest) {
       this.debug(`streaming: start ${((soonest - at) / this.rate).toFixed(3)} s late`);
       at = null;
@@ -405,7 +406,8 @@ export class StreamingTrack {
 
   private resume(r: Run, atFrame: number | null): void {
     const p = r.pausedAt ?? 0;
-    const nowFrame = Math.ceil(this.ctx.currentTime * this.rate) + Math.round(this.leadSec * this.rate);
+    const nowFrame =
+      Math.ceil(this.ctx.currentTime * this.rate) + Math.round(this.leadSec * this.rate);
     r.t0Frame = (atFrame ?? nowFrame) - p;
     r.pausedAt = null;
     r.chunks = r.chunks.filter((c) => {
@@ -549,7 +551,10 @@ export class StreamingTrack {
         const bytes = await run.stream.read();
         if (run.cancelled) return;
         const t0 = performance.now();
-        for (const f of splitter!.push(bytes ?? new Uint8Array(0), bytes === null)) {
+        const split: FrameSplitter =
+          splitter ?? new FrameSplitter(run.streamFrom, info.header, run.exact);
+        splitter = split;
+        for (const f of split.push(bytes ?? new Uint8Array(0), bytes === null)) {
           if (!run.exact && run.nextFrame < 0) {
             const est = estimateLanding(info, f.offset);
             run.nextFrame = est.frame;
@@ -725,7 +730,10 @@ export class StreamingTrack {
     node.onended = () => this.chunkEnded(run, chunk, node);
     chunk.node = node;
     this.onChunkScheduled?.(startFrame, chunk.buffer.length - offsetSamples);
-    node.start(chunkWhen(run.t0Frame, chunk.outPos + offsetSamples, this.rate), offsetSamples / this.rate);
+    node.start(
+      chunkWhen(run.t0Frame, chunk.outPos + offsetSamples, this.rate),
+      offsetSamples / this.rate
+    );
   }
 
   private chunkEnded(run: Run, chunk: Chunk, node: AudioBufferSourceNode): void {
@@ -774,7 +782,12 @@ export class StreamingTrack {
     const info = this.info;
     r.timeShift = (idx - landing.frame) * info.samplesPerFrame;
     r.exact = true;
-    r.expectedOut = expectedOutput(info, r.keepFrom + r.timeShift, r.keepTo + r.timeShift, this.rate);
+    r.expectedOut = expectedOutput(
+      info,
+      r.keepFrom + r.timeShift,
+      r.keepTo + r.timeShift,
+      this.rate
+    );
     this.debug(`streaming: landing corrected by ${(r.timeShift / info.sampleRate).toFixed(3)} s`);
     queueMicrotask(() => this.cb.onEndChanged());
   }

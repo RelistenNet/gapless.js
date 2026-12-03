@@ -57,9 +57,7 @@ export class StreamTrack extends Track {
   /** Bumped on every reposition: stale prepare() continuations are dropped. */
   private _gen = 0;
 
-  constructor(
-    opts: ConstructorParameters<typeof Track>[0] & { streaming?: StreamTrackOptions }
-  ) {
+  constructor(opts: ConstructorParameters<typeof Track>[0] & { streaming?: StreamTrackOptions }) {
     super(opts);
     this._q = opts.queue;
     this._streamOpts = opts.streaming ?? {};

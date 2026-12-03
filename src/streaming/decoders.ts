@@ -331,7 +331,8 @@ class WasmDecoder implements FrameDecoder {
           },
           (e: unknown) => {
             this.inFlight -= batch.length;
-            if (gen === this.generation) this.onError(e instanceof Error ? e : new Error(String(e)));
+            if (gen === this.generation)
+              this.onError(e instanceof Error ? e : new Error(String(e)));
           }
         );
       } else {
