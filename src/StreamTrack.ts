@@ -397,6 +397,9 @@ export class StreamTrack extends Track {
 
   override get currentTime(): number {
     if (this._fallback) return super.currentTime;
+    // A run being prepared (after a seek) replaces the engine's current one:
+    // its position is the target, not wherever the old run has got to.
+    if (this._preparing !== null) return this._seek;
     const ft = this._engine?.currentFileTime ?? null;
     if (ft === null) return this._seek;
     const t = Math.max(0, ft - this.clipStart);

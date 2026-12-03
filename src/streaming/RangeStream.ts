@@ -35,13 +35,13 @@ export class RangeStream {
   private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   /** Range requests made by this stream. */
   private n = 0;
-  /** Bytes asked for in the current range. */
-  private asked = 0;
   private got = 0;
   /** Server ignored Range and is sending the whole file: skip up to pos. */
   private skip = 0;
   private whole = false;
   private eof = false;
+  /** The file's size from Content-Range, or null if the server didn't say. */
+  private total: number | null = null;
   /** Failures in a row (reset by any successful read). */
   private failures = 0;
 
@@ -81,8 +81,14 @@ export class RangeStream {
       }
       if (done || !value) {
         this.reader = null;
-        // A short range means the file ended inside it.
-        if (this.whole || this.got < this.asked) {
+        if (this.whole) {
+          this.eof = true;
+          return null;
+        }
+        // A short range is the end of the file only if the file says so: a
+        // server may cap its responses. With Content-Range's total, go by
+        // that; without, ask again from here (the end is a 416 or nothing).
+        if (this.total !== null ? this.pos >= this.total : this.got === 0) {
           this.eof = true;
           return null;
         }
@@ -142,12 +148,15 @@ export class RangeStream {
       throw new Error(`gapless streaming: HTTP ${res.status}`);
     }
     this.rangeSupported = res.status === 206;
+    if (res.status === 206) {
+      const m = /\/(\d+)\s*$/.exec(res.headers.get('Content-Range') ?? '');
+      if (m) this.total = +m[1];
+    }
     if (res.status === 200) {
       // No Range support: the body is the whole file from byte 0.
       this.whole = true;
       this.skip = this.pos;
     }
-    this.asked = size;
     this.got = 0;
     this.reader = res.body.getReader();
   }

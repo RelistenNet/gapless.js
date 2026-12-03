@@ -108,6 +108,24 @@ describe("playbackMethod 'STREAMING'", () => {
     await vi.waitFor(() => expect(t.playbackEndContextTime).toBe(80));
   });
 
+  it('a pause right after a seek keeps the seek target (the new run is still being prepared)', async () => {
+    // seek(100) then pause() before prepare() resolves: the old run still
+    // says 10 s, and sampling it would overwrite the target, so the next
+    // play() would prepare the old position and undo the seek.
+    const { t, engine, finish } = playingOnFakeEngine();
+    t.seek(100);
+    t.pause();
+    expect(t.currentTime).toBe(100);
+    engine.currentFileTime = 100; // the prepared run is at the target
+    finish();
+    await Promise.resolve();
+    await Promise.resolve();
+    engine.prepare.mockClear();
+    t.play();
+    expect(engine.prepare).not.toHaveBeenCalled(); // plays the prepared run
+    expect(engine.play).toHaveBeenCalled();
+  });
+
   it('falling back to HYBRID while playing tells the queue its end time changed', () => {
     const { t, endChanged } = playingOnFakeEngine();
     (t as unknown as { _fallBack(e: unknown): void })._fallBack(new Error('decoder died'));

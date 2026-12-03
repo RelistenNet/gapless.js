@@ -77,7 +77,15 @@ function mp3(
 /** fetch serving `file` with Range support (or without, `ranges: false`), with optional failures. */
 function serve(
   file: Uint8Array,
-  opts: { ranges?: boolean; failFirst?: number; status?: number } = {}
+  opts: {
+    ranges?: boolean;
+    failFirst?: number;
+    status?: number;
+    /** Most bytes the server sends per range response, whatever was asked. */
+    cap?: number;
+    /** Send Content-Range (with the total, or '*' for unknown). */
+    contentRange?: 'total' | 'unknown';
+  } = {}
 ) {
   let fails = opts.failFirst ?? 0;
   const calls: string[] = [];
@@ -92,9 +100,15 @@ function serve(
     const m = /bytes=(\d+)-(\d+)/.exec(range);
     if (!m || opts.ranges === false) return new Response(file.slice(), { status: 200 });
     const a = +m[1];
-    const b = Math.min(+m[2], file.length - 1);
+    let b = Math.min(+m[2], file.length - 1);
+    if (opts.cap) b = Math.min(b, a + opts.cap - 1);
     if (a >= file.length) return new Response(null, { status: 416 });
-    return new Response(file.slice(a, b + 1), { status: 206 });
+    const headers: Record<string, string> = {};
+    if (opts.contentRange) {
+      headers['Content-Range'] =
+        `bytes ${a}-${b}/${opts.contentRange === 'total' ? file.length : '*'}`;
+    }
+    return new Response(file.slice(a, b + 1), { status: 206, headers });
   });
   vi.stubGlobal('fetch', f);
   return { fetch: f, calls };
@@ -118,6 +132,23 @@ describe('RangeStream', () => {
     const s = new RangeStream('x', 100, new AbortController().signal, stats(), [1000, 4096]);
     expect(await readAll(s)).toBe(file.length - 100);
     expect(s.rangeSupported).toBe(true);
+  });
+
+  it('reads on past a server that caps its range responses', async () => {
+    // Fewer bytes than asked for is not the end of the file: a server may
+    // cap responses. Content-Range says how big the file is.
+    const file = new Uint8Array(1_000_000).map((_, i) => i & 255);
+    const { calls } = serve(file, { cap: 65536, contentRange: 'total' });
+    const s = new RangeStream('x', 0, new AbortController().signal, stats(), [65536, 262144]);
+    expect(await readAll(s)).toBe(1_000_000);
+    expect(calls.length).toBeGreaterThan(2);
+  });
+
+  it('reads on past capped responses without a total, until the server says it ended', async () => {
+    const file = new Uint8Array(300_000);
+    serve(file, { cap: 65536, contentRange: 'unknown' });
+    const s = new RangeStream('x', 0, new AbortController().signal, stats(), [262144]);
+    expect(await readAll(s)).toBe(300_000);
   });
 
   it('retries a failed request with backoff and resumes where it was', async () => {
