@@ -9,6 +9,14 @@
 import { describe, it, expect, vi } from 'vitest';
 import { Track } from '../../src/Track';
 import type { TrackQueueRef } from '../../src/Track';
+import { _resetAudioContext } from '../../src/utils/audioContext';
+import { readAnalyserAt } from '../../src/utils/frameClock';
+// Pass-through, so a test can make one read unconfirmable or move its time.
+vi.mock('../../src/utils/frameClock', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../../src/utils/frameClock')>();
+  return { ...real, readAnalyserAt: vi.fn(real.readAnalyserAt) };
+});
+
 import {
   advanceTime,
   MockAudioBuffer,
@@ -66,6 +74,11 @@ interface Setup {
   /** The element's readyState at the crossover (default 4, playing smoothly). */
   readyState?: number;
   seekTarget?: number;
+  /**
+   * The first play of a session: no AudioContext yet, so play() creates it
+   * (after the element has started).
+   */
+  contextCreatedByPlay?: boolean;
 }
 
 function crossover(opts: Setup) {
@@ -87,6 +100,16 @@ function crossover(opts: Setup) {
   const t = new Track({ trackUrl: 'a.mp3', queue, start: opts.start, end: opts.end });
   const audio = t.audio as unknown as MockAudioElement;
   audio.duration = 60;
+  if (opts.contextCreatedByPlay) {
+    const ctx = (globalThis as any)._mockAudioContext;
+    _resetAudioContext();
+    vi.stubGlobal(
+      'AudioContext',
+      vi.fn(function () {
+        return ctx;
+      })
+    );
+  }
   t.play();
   advanceTime(T0);
   audio.readyState = opts.readyState ?? 4; // HAVE_ENOUGH_DATA: playing smoothly
@@ -194,6 +217,54 @@ describe('crossover alignment: measured', () => {
     expect(ramp[1]).toBeCloseTo(T0 + 0.03, 4);
   });
 
+  it('taps the first track of a session, whose play() creates the context', () => {
+    const { start, debug } = crossover({ reported: 10, actual: 9.978, contextCreatedByPlay: true });
+    expect(debug.some((m) => m.includes('measured=9.9780'))).toBe(true);
+    expect(Math.abs(start![1] - (9.978 + LEAD))).toBeLessThan(2 / SR);
+  });
+
+  it('carries on from before the clip start when the element landed short of it', () => {
+    // A seek to the clip start (30 s) landed at 29.6 s in a VBR file; the
+    // element is playing audio from before the clip. Skipping to 30 s would
+    // jump; starting where it is plays on seamlessly and the clip catches up.
+    const { t, start } = crossover({ reported: 31, actual: 29.6, start: 30, seeked: true });
+    expect(Math.abs(start![1] - (29.6 + LEAD))).toBeLessThan(2 / SR); // file time, before 30
+    expect(t.currentTime).toBe(0); // reported as the clip start until it gets there
+    // It ends 0.4 s later than a start at the clip start would: at
+    // when + (30 s of clip + the 0.38 s still before it).
+    expect(t.playbackEndContextTime!).toBeCloseTo(start![0] + 30 + 0.38, 3);
+  });
+
+  it('tells repeats apart with the whole analyser buffer when 0.4 s is ambiguous', () => {
+    // 0.1 s of noise repeats from 9.45 s on: the last 0.4 s before 10 s
+    // matches every 0.1 s. The whole buffer (0.74 s) reaches back into
+    // unique audio and matches only once.
+    const loop = noise(Math.round(0.1 * SR), 9);
+    const data = FILE.slice();
+    for (let i = Math.round(9.45 * SR); i < Math.round(10.5 * SR); i++) {
+      data[i] = loop[i % loop.length];
+    }
+    const { start, debug } = crossover({
+      reported: 10,
+      actual: 10,
+      bufferData: data,
+      tapSamples: data.subarray(0, 10 * SR),
+    });
+    expect(debug.some((m) => m.includes('measured=10.0000'))).toBe(true);
+    expect(Math.abs(start![1] - (10 + LEAD))).toBeLessThan(2 / SR);
+  });
+
+  it('starts from the time a confirmed analyser read gives', () => {
+    // The read is confirmed for 10 ms ago (as if currentTime had run ahead
+    // of the analyser): the element has played 10 ms more by now.
+    vi.mocked(readAnalyserAt).mockImplementationOnce((ctx, analyser, out) => {
+      analyser.getFloatTimeDomainData(out);
+      return { at: ctx.currentTime - 0.01, confirmed: true };
+    });
+    const { start } = crossover({ reported: 10, actual: 9.978 });
+    expect(Math.abs(start![1] - (9.978 + LEAD + 0.01))).toBeLessThan(2 / SR);
+  });
+
   it('lets go of the tap once crossed over', () => {
     const { t } = crossover({ reported: 10, actual: 9.98 });
     expect((t as any)._tapNode).toBeNull();
@@ -286,6 +357,13 @@ describe('crossover alignment: falls back to currentTime', () => {
     const { start, tap } = crossover({ reported: 10, actual: 9.98, resumedAgo: 0.2 });
     expect(tap.getFloatTimeDomainData).not.toHaveBeenCalled();
     byCurrentTime(start, 10);
+  });
+
+  it("when no analyser read can be confirmed (a render quantum's doubt)", () => {
+    vi.mocked(readAnalyserAt).mockReturnValueOnce(null);
+    const { start, debug } = crossover({ reported: 10, actual: 9.98 });
+    byCurrentTime(start, 10);
+    expect(debug.some((m) => m.includes('fallback=timing'))).toBe(true);
   });
 
   it('when the element is stalled to buffer, without reading the tap', () => {

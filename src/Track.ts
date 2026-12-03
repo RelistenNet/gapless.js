@@ -6,6 +6,7 @@ import { createActor, fromPromise, assign } from 'xstate';
 import { getAudioContext, resumeAudioContext } from './utils/audioContext';
 import { acquireBuffer, hasBuffer, releaseBuffer } from './utils/bufferCache';
 import { findAlignment } from './utils/alignment';
+import { readAnalyserAt, startFrameClock } from './utils/frameClock';
 import { createTrackMachine } from './machines/track.machine';
 import { fetchDecodeMachine } from './machines/fetchDecode.machine';
 import type { TrackContext } from './machines/track.machine';
@@ -190,6 +191,9 @@ export class Track {
         // then fade a track that is still streaming.
         this._html5GainNode.connect(this._fadeGainNode);
         this.audio.volume = 1;
+        // The first play of a session starts the element before the context
+        // exists, so _playHtml5 had nothing to tap: tap it now.
+        if (!this.audio.paused) this._connectTap();
       } catch {
         this._mediaElementSource = null;
         this._html5GainNode = null;
@@ -1123,9 +1127,12 @@ export class Track {
       this._crossoverComputedOffset = startOffset;
     }
     if (measured) {
-      startOffset = Math.max(0, measured.fileTime - this.clipStart);
+      // Can be before the clip start: a seek in a VBR MP3 can land short of
+      // it, and the element is then playing audio from before the clip.
+      // Carry on from there (the clip catches up) rather than skip ahead.
+      startOffset = Math.max(-this.clipStart, measured.fileTime - this.clipStart);
       startAt = measured.at;
-      this._crossoverComputedOffset = startOffset;
+      this._crossoverComputedOffset = Math.max(0, startOffset);
       if (this.clipEnd !== null) {
         clipEndCtx = measured.at + Math.max(0, this.clipEnd - measured.fileTime) / (rate || 1);
         // A mute the clip-end check armed from currentTime may fall before the
@@ -1196,6 +1203,7 @@ export class Track {
       this._mediaElementSource.connect(tap);
       this._tapNode = tap;
       this._tapFreshAt = this.ctx.currentTime;
+      startFrameClock(this.ctx);
     } catch {
       this._tapNode = null;
     }
@@ -1224,8 +1232,10 @@ export class Track {
    *     the Xing TOC estimate puts it, but reports the time it was asked for.
    * So match the last CROSSOVER_TAP_SEC of the element's output, read off an
    * AnalyserNode on the MediaElementAudioSourceNode, against the buffer. The
-   * analyser's newest sample is the one rendered at ctx.currentTime (measured
-   * within one 128-frame render quantum in Chrome and Safari).
+   * analyser's newest sample is the one rendered at ctx.currentTime, except
+   * when a read lands between the browser updating the two (a few percent of
+   * reads, one 128-frame render quantum off); a frame clock catches those and
+   * the read is retried (utils/frameClock).
    *
    * Not attempted (null) when the element is seeking or stalled, when less
    * than a capture's worth of audio has arrived since a seek or stall (the
@@ -1239,16 +1249,21 @@ export class Track {
     const ctx = this.ctx;
     const tap = this._tapNode;
     const buffer = this.audioBuffer;
-    if (!ctx || !tap || !buffer) return null;
+    if (!ctx || !buffer) return null;
+    const skip = (why: string) => {
+      this.queueRef.onDebug(`crossover align track=${this.key} fallback=${why}`);
+      return null;
+    };
+    if (!tap) return skip('no-tap');
     // Seeking, or stalled to buffer (output silent, position frozen): the
     // capture wouldn't show where it is playing.
     const HAVE_FUTURE_DATA = 3;
-    if (this.audio.seeking || this.audio.paused || this.audio.readyState < HAVE_FUTURE_DATA) {
-      return null;
-    }
-    if (this.queueRef.playbackRate !== 1 || this.audio.playbackRate !== 1) return null;
+    if (this.audio.seeking) return skip('seeking');
+    if (this.audio.paused) return skip('paused');
+    if (this.audio.readyState < HAVE_FUTURE_DATA) return skip('stalled');
+    if (this.queueRef.playbackRate !== 1 || this.audio.playbackRate !== 1) return skip('rate');
     const sr = buffer.sampleRate;
-    if (sr !== ctx.sampleRate) return null;
+    if (sr !== ctx.sampleRate) return skip('sample-rate');
 
     // Too little audio since a seek or stall: the capture would be mostly
     // from before it, and could match there (undoing the seek).
@@ -1260,13 +1275,17 @@ export class Track {
     }
 
     const data = new Float32Array(tap.fftSize);
-    const at = ctx.currentTime;
-    tap.getFloatTimeDomainData(data);
+    // The frame of the analyser's newest sample, checked against a frame clock:
+    // ctx.currentTime alone is a render quantum off now and then (see frameClock).
+    const read = readAnalyserAt(ctx, tap, data);
+    if (!read) return skip('timing');
+    const { at, confirmed } = read;
     const reported = this.audio.currentTime;
-    const n = Math.min(data.length, Math.round(CROSSOVER_TAP_SEC * sr));
-    const capture = data.subarray(data.length - n);
+    const capture = data.subarray(
+      data.length - Math.min(data.length, Math.round(CROSSOVER_TAP_SEC * sr))
+    );
     // Where currentTime puts the capture's first sample.
-    const guess = reported * sr - n;
+    const guess = reported * sr - capture.length;
 
     const t0 = performance.now();
     let match = findAlignment(capture, buffer, guess, CROSSOVER_SEARCH_SEC * sr);
@@ -1275,6 +1294,17 @@ export class Track {
       // A seek can be off by a good part of one Xing TOC entry (1% of the file).
       radius = Math.min(10, Math.max(2, buffer.duration * 0.01));
       match = findAlignment(capture, buffer, guess, radius * sr);
+    }
+    let n = capture.length;
+    if (
+      match === 'ambiguous' &&
+      at - this._tapFreshAt >= data.length / sr + CROSSOVER_TAP_FRESH_MARGIN_SEC
+    ) {
+      // Repetitive material: the analyser's whole buffer (0.68 s at 48 kHz)
+      // usually tells the repeats apart (offline on archive.org files: 28 of
+      // 29 ambiguous matches resolved, none wrongly).
+      n = data.length;
+      match = findAlignment(data, buffer, reported * sr - n, radius * sr);
     }
     const ms = (performance.now() - t0).toFixed(1);
 
@@ -1286,7 +1316,7 @@ export class Track {
     }
     const fileTime = (match.index + n) / sr;
     this.queueRef.onDebug(
-      `crossover align track=${this.key} currentTime=${reported.toFixed(4)} measured=${fileTime.toFixed(4)} diff=${((fileTime - reported) * 1000).toFixed(1)}ms peak=${match.peak.toFixed(3)} second=${match.secondRatio.toFixed(2)} search=±${radius.toFixed(2)}s cost=${ms}ms`
+      `crossover align track=${this.key} currentTime=${reported.toFixed(4)} measured=${fileTime.toFixed(4)} diff=${((fileTime - reported) * 1000).toFixed(1)}ms peak=${match.peak.toFixed(3)} second=${match.secondRatio.toFixed(2)} search=±${radius.toFixed(2)}s capture=${(n / sr).toFixed(2)}s timing=${confirmed ? 'confirmed' : 'unchecked'} cost=${ms}ms`
     );
     return { fileTime, at };
   }
@@ -1325,8 +1355,11 @@ export class Track {
 
     const rate = this.queueRef.playbackRate;
     const maxOffset = this._bufferClipLength;
+    // Below 0 (before the clip start) only when the crossover found the
+    // element playing there; never before the start of the file.
+    const lowest = offset < 0 ? -this.clipStart : 0;
     const effectiveOffset = Math.max(
-      0,
+      lowest,
       Math.min(offset + (when - (offsetAt ?? now)) * rate, maxOffset)
     );
 
