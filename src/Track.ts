@@ -44,6 +44,10 @@ export interface TrackQueueRef {
    * without the progress loop, which doesn't run in a background tab.
    */
   onTimingChanged?(track: Track): void;
+  /** A streaming track's end time moved (it stalled, resumed, or its true end became known). */
+  onEndTimeChanged?(track: Track): void;
+  /** A streaming track stopped to rebuffer (true) or resumed (false). */
+  onBuffering?(track: Track, buffering: boolean): void;
 }
 
 /** How close to the end (in seconds) before we attempt gapless scheduling. */
@@ -89,7 +93,7 @@ let _autoKey = 0;
 
 /** Equal-power crossfade curves: the two gains' squares sum to 1 throughout. */
 const CURVE_POINTS = 64;
-const FADE_IN_CURVE = Float32Array.from({ length: CURVE_POINTS }, (_, i) =>
+export const FADE_IN_CURVE = Float32Array.from({ length: CURVE_POINTS }, (_, i) =>
   Math.sin(((i / (CURVE_POINTS - 1)) * Math.PI) / 2)
 );
 const FADE_OUT_CURVE = Float32Array.from({ length: CURVE_POINTS }, (_, i) =>
@@ -153,7 +157,7 @@ export class Track {
   // ---- Web Audio nodes -----------------------------------------------------
   private readonly _playbackMethod: PlaybackMethod;
 
-  private get ctx(): AudioContext | null {
+  protected get ctx(): AudioContext | null {
     // A destroyed track never builds its nodes again (a late call would
     // connect a new GainNode to the destination and re-route the element).
     if (this._playbackMethod === 'HTML5_ONLY' || this._destroyed) return null;
@@ -338,7 +342,10 @@ export class Track {
       };
     }
 
-    this._playbackMethod = opts.queue.playbackMethod;
+    // STREAMING tracks (StreamTrack) fall back to HYBRID, so that is what
+    // this class's own machinery runs as.
+    this._playbackMethod =
+      opts.queue.playbackMethod === 'STREAMING' ? 'HYBRID' : opts.queue.playbackMethod;
 
     const initialContext: TrackContext = {
       trackUrl: this._trackUrl,
@@ -809,13 +816,13 @@ export class Track {
   }
 
   /** Where Web Audio sources connect: the fade node (made with gainNode in the ctx getter). */
-  private get _sourceOutput(): AudioNode {
+  protected get _sourceOutput(): AudioNode {
     const out = this._fadeGainNode ?? this.gainNode;
     if (!out) throw new Error('gapless: no Web Audio output for this track');
     return out;
   }
 
-  private _rampFade(curve: Float32Array, at: number, duration: number): void {
+  protected _rampFade(curve: Float32Array, at: number, duration: number): void {
     const gain = this._fadeGainNode?.gain;
     if (!gain || !this.ctx) return;
     gain.cancelScheduledValues(0);
@@ -831,7 +838,7 @@ export class Track {
     gain.setValueCurveAtTime(curve, start, left);
   }
 
-  private _resetFade(): void {
+  protected _resetFade(): void {
     const gain = this._fadeGainNode?.gain;
     if (!gain || !this.ctx) return;
     gain.cancelScheduledValues(0);
@@ -939,6 +946,19 @@ export class Track {
     const rate = this.sourceNode.playbackRate.value || 1;
     const bufferRemaining = this._bufferClipLength - this._waRefTrackTime;
     return this._waRefCtxTime + bufferRemaining / rate;
+  }
+
+  /**
+   * The end time can't be known now (a streaming track waiting for audio):
+   * nothing should be scheduled against it.
+   */
+  get endTimePending(): boolean {
+    return false;
+  }
+
+  /** Whether this track's start and end are trimmed exactly (see StreamTrack). */
+  get gaplessExact(): boolean {
+    return true;
   }
 
   get isBufferLoaded(): boolean {

@@ -13,6 +13,8 @@ import {
 import { createQueueMachine } from './machines/queue.machine';
 import type { PlayList } from './machines/queue.machine';
 import { Track, normalizeClip } from './Track';
+import { StreamTrack } from './StreamTrack';
+import { prewarmDecoders } from './streaming/decoders';
 import type { TrackQueueRef } from './Track';
 import { throttle } from './utils/throttle';
 import type {
@@ -104,6 +106,8 @@ export class Queue implements TrackQueueRef {
   private readonly _onError?: (error: Error) => void;
   private readonly _onPlayBlocked?: () => void;
   private readonly _onDebug?: (msg: string) => void;
+  private readonly _onBuffering?: (buffering: boolean, info: TrackInfo) => void;
+  private readonly _streamingOptions: NonNullable<GaplessOptions['streaming']>;
 
   readonly playbackMethod: PlaybackMethod;
 
@@ -187,6 +191,8 @@ export class Queue implements TrackQueueRef {
       onError,
       onPlayBlocked,
       onDebug,
+      onBuffering,
+      streaming,
       playbackMethod = 'HYBRID',
       trackMetadata = [],
       volume: initialVolume = 1,
@@ -203,6 +209,17 @@ export class Queue implements TrackQueueRef {
     this._preloadNumTracks = Math.max(0, preloadNumTracks);
     this._playbackRate = Math.min(4, Math.max(0.25, initialPlaybackRate));
     this.playbackMethod = playbackMethod;
+    this._onBuffering = onBuffering;
+    this._streamingOptions = streaming ?? {};
+    if (playbackMethod === 'STREAMING') {
+      // Streaming plays at rate 1 only.
+      if (this._playbackRate !== 1) {
+        onDebug?.(`STREAMING plays at rate 1: playbackRate ${this._playbackRate} ignored`);
+      }
+      this._playbackRate = 1;
+      // Decoders ready before the first play (the WASM one is a download).
+      void prewarmDecoders().catch(() => {});
+    }
     this._onProgress = onProgress;
     this._onEnded = onEnded;
     this._onPlayNextTrack = onPlayNextTrack;
@@ -217,14 +234,13 @@ export class Queue implements TrackQueueRef {
       window.addEventListener('pageshow', this._onPageShow);
     }
 
-    this._tracks = tracks.map(
-      (url, i) =>
-        new Track({
-          trackUrl: url,
-          queue: this,
-          key: `gapless-${++this._keySeq}`,
-          metadata: trackMetadata[i],
-        })
+    this._tracks = tracks.map((url, i) =>
+      this._newTrack({
+        trackUrl: url,
+        queue: this,
+        key: `gapless-${++this._keySeq}`,
+        metadata: trackMetadata[i],
+      })
     );
 
     // -----------------------------------------------------------------------
@@ -431,6 +447,11 @@ export class Queue implements TrackQueueRef {
   }
 
   setPlaybackRate(rate: number): void {
+    if (this.playbackMethod === 'STREAMING') {
+      // Streaming plays at rate 1 only: the rate stays 1.
+      if (rate !== 1) this.onDebug(`STREAMING plays at rate 1: setPlaybackRate(${rate}) ignored`);
+      return;
+    }
     const clamped = Math.min(4, Math.max(0.25, rate));
     this._playbackRate = clamped;
     const cur = this._currentTrack;
@@ -460,7 +481,7 @@ export class Queue implements TrackQueueRef {
     normalizeClip(options.start, options.end);
     assertCrossfade(options.crossfade);
     const metadata = options.metadata ?? ({} as TrackMetadata);
-    const track = new Track({
+    const track = this._newTrack({
       trackUrl: url,
       queue: this,
       key: options.key ?? this._newKey(),
@@ -841,6 +862,24 @@ export class Queue implements TrackQueueRef {
     if (track === this._currentTrack) this._reconcileStreamingTransition(track);
   }
 
+  /** STREAMING: a track's end time moved (stall, resume, true end known). Redo its transition. */
+  onEndTimeChanged(track: Track): void {
+    if (track === this._currentTrack && this.isPlaying) {
+      this.onDebug(`end time of ${track.key} changed: rescheduling its transition`);
+      this._rescheduleGapless(track);
+    } else if (track === this._scheduledNext) {
+      // The incoming track can't keep its start (it fell back): schedule again.
+      this._cancelScheduledGapless();
+      if (this.isPlaying) this._tryScheduleGapless(this._currentTrack);
+    }
+  }
+
+  onBuffering(track: Track, buffering: boolean): void {
+    if (track !== this._currentTrack) return;
+    this.onDebug(`${track.key} ${buffering ? 'buffering' : 'resumed'}`);
+    this._onBuffering?.(buffering, track.toInfo());
+  }
+
   /**
    * A transition timed from a streaming track's predicted end goes wrong if
    * the element stalls: its clock stops while the AudioContext's runs on.
@@ -982,8 +1021,14 @@ export class Queue implements TrackQueueRef {
     for (const listener of this._changeListeners) listener(change);
   }
 
+  /** A Track, or a StreamTrack in STREAMING mode. */
+  private _newTrack(opts: ConstructorParameters<typeof Track>[0]): Track {
+    if (this.playbackMethod !== 'STREAMING') return new Track(opts);
+    return new StreamTrack({ ...opts, streaming: this._streamingOptions });
+  }
+
   private _createTrack(e: Entry): Track {
-    return new Track({
+    return this._newTrack({
       trackUrl: e.url,
       queue: this,
       key: e.key,
@@ -1260,6 +1305,11 @@ export class Queue implements TrackQueueRef {
       );
       return;
     }
+    if (fade === 0 && (!current.gaplessExact || !next.gaplessExact)) {
+      this.onDebug(
+        `join ${current.key} → ${next.key} is not gapless: a file without a LAME tag can't be trimmed exactly`
+      );
+    }
     if (fade > 0) {
       current.scheduleFadeOut(start, fade);
     } else if (current.playbackType === 'HTML5') {
@@ -1348,6 +1398,8 @@ export class Queue implements TrackQueueRef {
   private _computeTrackEndTime(track: Track): number | null {
     const ctx = getAudioContext();
     if (!ctx) return null;
+    // A streaming track waiting for audio has no end to schedule against yet.
+    if (track.endTimePending) return null;
 
     // Web Audio playback: derive the end time from the source node's live
     // playback anchor. For an uninterrupted gapless chain this equals

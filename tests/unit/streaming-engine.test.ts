@@ -1,0 +1,401 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { advanceTime, MockAudioBufferSourceNode } from '../setup';
+import { parseFrameHeader } from '../../src/streaming/mp3';
+import type { FrameDecoder, DecodedPcm, IndexedFrame } from '../../src/streaming/decoders';
+
+// A fake decoder: each frame decodes to 1152 samples all equal to its index,
+// so the output shows exactly which frames played where.
+vi.mock('../../src/streaming/decoders', () => {
+  class FakeDecoder implements FrameDecoder {
+    readonly kind = 'wasm' as const;
+    onOutput: (pcm: DecodedPcm) => void = () => {};
+    onError: (e: Error) => void = () => {};
+    busyMs = 0;
+    tailExtra = 0;
+    pending = 0;
+    decode(frames: IndexedFrame[]): void {
+      for (const f of frames) {
+        const fill = (globalThis as { __fakeFill?: number }).__fakeFill;
+        const ch = new Float32Array(1152).fill(fill ?? f.index);
+        this.onOutput({ rawStart: f.index * 1152, channels: [ch, ch.slice()] });
+      }
+    }
+    flush(): Promise<void> {
+      return Promise.resolve();
+    }
+    reset(): Promise<void> {
+      return Promise.resolve();
+    }
+    close = vi.fn();
+  }
+  return {
+    createDecoder: vi.fn(async () => new FakeDecoder()),
+    webCodecsSupportsMp3Cached: vi.fn(async () => false),
+    prewarmDecoders: vi.fn(async () => {}),
+  };
+});
+
+const { StreamingTrack } = await import('../../src/streaming/StreamingTrack');
+const { TrackSource } = await import('../../src/streaming/source');
+type TrackSourceT = InstanceType<typeof TrackSource>;
+
+function frame(fill: number): Uint8Array {
+  const h = Uint8Array.from([0xff, 0xfb, 0x90, 0x00]);
+  const f = new Uint8Array(parseFrameHeader(h, 0)!.frameLength).fill(fill);
+  f.set(h);
+  return f;
+}
+
+function mp3(n: number): Uint8Array {
+  const x = frame(0);
+  let p = 36;
+  x.set([0x58, 0x69, 0x6e, 0x67, 0, 0, 0, 0x0f], p);
+  p += 8;
+  const u32 = (v: number) => [(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255];
+  x.set(u32(n), p);
+  x.set(u32(417 * (n + 1)), p + 4);
+  x.set(
+    Array.from({ length: 100 }, (_, i) => Math.floor((i / 100) * 256)),
+    p + 8
+  );
+  p += 112;
+  x.set(
+    [...'LAME3.99r'].map((c) => c.charCodeAt(0)),
+    p
+  );
+  x[p + 21] = 576 >> 4;
+  x[p + 22] = ((576 & 15) << 4) | (1000 >> 8);
+  x[p + 23] = 1000 & 255;
+  const out = new Uint8Array(417 * (n + 1));
+  out.set(x);
+  for (let i = 0; i < n; i++) out.set(frame(1), 417 * (i + 1));
+  return out;
+}
+
+/** Serve `file` by Range; `gate` holds requests past a byte until released. */
+function serve(file: Uint8Array) {
+  const gate = { from: Infinity, release: () => {} };
+  let held: (() => void)[] = [];
+  gate.release = () => {
+    gate.from = Infinity;
+    const h = held;
+    held = [];
+    for (const f of h) f();
+  };
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (_u: string, init?: RequestInit) => {
+      const m = /bytes=(\d+)-(\d+)/.exec((init!.headers as Record<string, string>).Range)!;
+      const a = +m[1];
+      if (a >= gate.from) await new Promise<void>((r) => held.push(r));
+      const b = Math.min(+m[2], file.length - 1);
+      if (a >= file.length) return new Response(null, { status: 416 });
+      return new Response(file.slice(a, b + 1), { status: 206 });
+    })
+  );
+  return gate;
+}
+
+type Ctx = {
+  createBuffer: unknown;
+  sampleRate: number;
+  createBufferSource: ReturnType<typeof vi.fn>;
+};
+function ctx(): Ctx {
+  const c = (globalThis as unknown as { _mockAudioContext: Ctx })._mockAudioContext;
+  c.createBuffer = (ch: number, n: number, rate: number) => {
+    const data = Array.from({ length: ch }, () => new Float32Array(n));
+    return {
+      numberOfChannels: ch,
+      length: n,
+      sampleRate: rate,
+      duration: n / rate,
+      getChannelData: (i: number) => data[i],
+      copyToChannel: (src: Float32Array, i: number, at = 0) => data[i].set(src, at),
+    };
+  };
+  return c;
+}
+
+function nodes(c: Ctx): MockAudioBufferSourceNode[] {
+  return c.createBufferSource.mock.results.map((r) => r.value as MockAudioBufferSourceNode);
+}
+
+/** Play scheduled chunks out, one by one, letting the pipeline refill in between, until `until()`. */
+const played = new WeakSet<MockAudioBufferSourceNode>();
+async function playOut(c: Ctx, until: () => boolean): Promise<void> {
+  for (let i = 0; i < 400 && !until(); i++) {
+    await new Promise((r) => setTimeout(r, 2));
+    const n = nodes(c).find((x) => x.onended && !played.has(x) && x.start.mock.calls.length);
+    if (!n) continue;
+    played.add(n);
+    advanceTime((n.buffer as unknown as { duration: number }).duration);
+    n.simulateEnded();
+  }
+}
+
+function setup(
+  _file: Uint8Array,
+  o: { cacheBytes?: number; startSec?: number; rebufferSec?: number; source?: TrackSourceT } = {}
+) {
+  const c = ctx();
+  const events: string[] = [];
+  const src = o.source ?? new TrackSource({ url: 'x', retryDelays: [0], cacheBytes: o.cacheBytes });
+  const t = new StreamingTrack({
+    source: src,
+    ctx: c as unknown as AudioContext,
+    destination: {} as AudioNode,
+    startSec: o.startSec ?? 1,
+    rebufferSec: o.rebufferSec ?? 2,
+    aheadSec: 4,
+    callbacks: {
+      onEnded: () => events.push('ended'),
+      onStall: (s) => events.push(`stall:${s}`),
+      onEndChanged: () => events.push('endChanged'),
+      onReady: () => events.push('ready'),
+      onError: (e) => events.push(`error:${e.message}`),
+    },
+  });
+  return { c, t, src, events };
+}
+
+beforeEach(() => {
+  vi.useRealTimers();
+});
+
+describe('StreamingTrack', () => {
+  it('prepares, then plays chunks back to back on whole frames, with an exact end time', async () => {
+    serve(mp3(400)); // 400 frames ≈ 10.4 s
+    const { c, t, events } = setup(mp3(400));
+    await t.prepare(0, null);
+    await vi.waitFor(() => expect(events).toContain('ready'));
+    expect(nodes(c)).toHaveLength(0); // nothing scheduled while prepared
+    t.play(44100 * 2); // gapless-style start at context frame 88200
+    const ns = nodes(c);
+    expect(ns.length).toBeGreaterThan(0);
+    let expectWhen = 2;
+    for (const n of ns) {
+      const when = n.start.mock.calls[0][0] as number;
+      expect(when * 44100).toBeCloseTo(expectWhen * 44100, 6);
+      expectWhen += (n.buffer as unknown as { length: number }).length / 44100;
+    }
+    // First output sample is frame 0's sample 1105 (LAME delay + decoder delay).
+    const first = (
+      ns[0].buffer as unknown as { getChannelData(i: number): Float32Array }
+    ).getChannelData(0);
+    expect(first[0]).toBe(0);
+    expect(first[1152 - 1105]).toBe(1);
+    // Exact end: 400 frames - 1105 - (1000 - 529) samples.
+    expect(t.endTime).toBeCloseTo(2 + (400 * 1152 - 1105 - 471) / 44100, 9);
+  });
+
+  it('stalls when the audio runs out, reports it, and resumes later instead of shifting', async () => {
+    const file = mp3(1200);
+    const gate = serve(file);
+    gate.from = 300_000; // hold the download about 18 s in
+    const { c, t, events } = setup(file);
+    await t.prepare(0, null);
+    t.play(null);
+    await vi.waitFor(() => expect(nodes(c).length).toBeGreaterThan(3));
+    await playOut(c, () => events.includes('stall:true'));
+    expect(events).toContain('stall:true');
+    expect(t.stalled).toBe(true);
+    expect(t.endTime).toBeNull();
+    const before = nodes(c).length;
+    gate.release();
+    await vi.waitFor(() => expect(events).toContain('stall:false'));
+    const resumed = nodes(c)[before];
+    // It starts from now (a reported gap), not at the old timeline's slot.
+    expect(resumed.start.mock.calls[0][0]).toBeGreaterThanOrEqual(
+      (globalThis as unknown as { _mockAudioContext: { currentTime: number } })._mockAudioContext
+        .currentTime
+    );
+  });
+
+  it("gets ready at a clip start past the compressed cache's capacity", async () => {
+    // The cache holds ~200 frames; the clip starts at frame 15000. The reader
+    // must say where it reads from before waiting, or nothing before it can
+    // be evicted and the download waits for room forever.
+    const file = mp3(20000);
+    serve(file);
+    const { t, events } = setup(file, { cacheBytes: 200 * 417 });
+    await t.prepare((15000 * 1152) / 44100, null, { exact: true });
+    await vi.waitFor(() => expect(events).toContain('ready'), { timeout: 3000 });
+  });
+
+  it('ends a run started exactly at the end of the track (nothing left to play)', async () => {
+    // A seek to the very end: the run decodes nothing, schedules no chunk,
+    // so no chunk's end can report the track ended. It must end anyway.
+    const file = mp3(400);
+    serve(file);
+    const { t, events } = setup(file);
+    const end = (400 * 1152 - 1105 - 471) / 44100; // the track's exact duration
+    await t.prepare(end, null, { exact: true });
+    t.play(null);
+    await vi.waitFor(() => expect(events).toContain('ended'), { timeout: 2000 });
+    expect(events.filter((e) => e === 'ended')).toHaveLength(1);
+  });
+
+  it('ends a prepared empty run when it is played later', async () => {
+    const file = mp3(400);
+    serve(file);
+    const { t, events } = setup(file);
+    const end = (400 * 1152 - 1105 - 471) / 44100;
+    await t.prepare(end, null, { exact: true });
+    await vi.waitFor(() => expect(events).toContain('ready'));
+    expect(events).not.toContain('ended');
+    t.play(null);
+    await vi.waitFor(() => expect(events).toContain('ended'));
+  });
+
+  it('starts when startSec is longer than the rebuffer threshold', async () => {
+    // A paused run must keep decoding until it has what a start needs, not
+    // stop at the rebuffer threshold and wait for a start that never comes.
+    const file = mp3(1200); // ~31 s
+    serve(file);
+    const { c, t, events } = setup(file, { startSec: 5, rebufferSec: 2.5 });
+    await t.prepare(0, null);
+    t.play(null);
+    await vi.waitFor(() => expect(nodes(c).length).toBeGreaterThan(0), { timeout: 2000 });
+    expect(events).not.toContain('ended');
+  });
+
+  it("a prepared reader of a shared file doesn't pin the cache for the one that plays", async () => {
+    // Two clips of one file share its download. B is prepared at the start
+    // and sits buffered; A starts at frame 15000, far past what the cache
+    // holds. B's read position must not stop eviction (B can fetch its
+    // frames again from their exact offsets if it plays later).
+    const file = mp3(20000);
+    serve(file);
+    const source = new TrackSource({ url: 'x', retryDelays: [0], cacheBytes: 200 * 417 });
+    const b = setup(file, { source });
+    await b.t.prepare(0, null, { exact: true });
+    await vi.waitFor(() => expect(b.events).toContain('ready'));
+    const a = setup(file, { source });
+    await a.t.prepare((15000 * 1152) / 44100, null, { exact: true });
+    await vi.waitFor(() => expect(a.events).toContain('ready'), { timeout: 3000 });
+
+    // B still plays seamlessly from the start: what was evicted under it is
+    // fetched again from its exact offsets.
+    a.t.stop();
+    // B had buffered ~3 s (≈115 frames); what follows it was evicted.
+    expect(source.frame(150)).toBeNull();
+    const before = nodes(b.c).length;
+    b.t.play(null);
+    await playOut(b.c, () => nodes(b.c).length - before >= 15);
+    const samples: number[] = [];
+    for (const n of nodes(b.c).slice(before)) {
+      const ch = (
+        n.buffer as unknown as { getChannelData(i: number): Float32Array }
+      ).getChannelData(0);
+      for (const v of ch) samples.push(v);
+    }
+    expect(samples.length).toBeGreaterThan(10 * 44100);
+    // The fake decoder writes each frame's index into its samples: they must
+    // run 0, 1, 2, … with no frame skipped or repeated.
+    for (let i = 1; i < samples.length; i++) {
+      const step = samples[i] - samples[i - 1];
+      if (step !== 0 && step !== 1)
+        throw new Error(`jump from frame ${samples[i - 1]} to ${samples[i]} at sample ${i}`);
+    }
+    expect(b.events.some((e) => e.startsWith('error') || e === 'stall:true')).toBe(false);
+  });
+
+  it('starts a resampled run with real history: no transient at a clip join', async () => {
+    // A 44.1 kHz file on a 48 kHz context, constant input: a run starting
+    // exactly at 1 s must not feed the resampler zeros as the history before
+    // its first output, or the join of two clips there dips.
+    const c = ctx();
+    const rate = c.sampleRate;
+    c.sampleRate = 48000;
+    (globalThis as { __fakeFill?: number }).__fakeFill = 1;
+    try {
+      const file = mp3(400);
+      serve(file);
+      const { t, events } = setup(file);
+      await t.prepare(1, null, { exact: true });
+      await vi.waitFor(() => expect(events).toContain('ready'));
+      t.play(null);
+      const first = nodes(c).find((n) => n.start.mock.calls.length)!;
+      const out = (
+        first.buffer as unknown as { getChannelData(i: number): Float32Array }
+      ).getChannelData(0);
+      let worst = 0;
+      for (let i = 0; i < 2000; i++) worst = Math.max(worst, Math.abs(out[i] - 1));
+      expect(worst).toBeLessThan(0.005);
+    } finally {
+      c.sampleRate = rate;
+      delete (globalThis as { __fakeFill?: number }).__fakeFill;
+    }
+  });
+
+  it('closes a decoder that finishes starting after the track was destroyed', async () => {
+    const decoders = await import('../../src/streaming/decoders');
+    let finish!: () => void;
+    const gate = new Promise<void>((r) => (finish = r));
+    const made: { close: ReturnType<typeof vi.fn> }[] = [];
+    vi.mocked(decoders.createDecoder).mockImplementationOnce(async (...args) => {
+      await gate;
+      const d = await vi.mocked(decoders.createDecoder).getMockImplementation()!(...args);
+      made.push(d as unknown as { close: ReturnType<typeof vi.fn> });
+      return d;
+    });
+    const file = mp3(400);
+    serve(file);
+    const { t } = setup(file);
+    void t.prepare(0, null);
+    await new Promise((r) => setTimeout(r, 20)); // waiting on the decoder
+    t.destroy();
+    finish();
+    await vi.waitFor(() => expect(made).toHaveLength(1));
+    await vi.waitFor(() => expect(made[0].close).toHaveBeenCalled());
+  });
+
+  it('reports ready when a start was asked for before it had buffered', async () => {
+    // The usual first play() (and a seek while playing): the start is
+    // pending when the audio arrives, so it starts straight away; it must
+    // still say it is ready (the track's LOADED state hangs on it).
+    const file = mp3(1200);
+    serve(file);
+    const { c, t, events } = setup(file);
+    await t.prepare(0, null); // returns once the run exists, before it has audio
+    expect(events).not.toContain('ready');
+    t.play(null);
+    await vi.waitFor(() => expect(nodes(c).length).toBeGreaterThan(3));
+    expect(events.filter((e) => e === 'ready')).toHaveLength(1);
+  });
+
+  it('a clip ending exactly at the file end keeps all of its audio', async () => {
+    // keepTo == the playable end: the run reaches EOF, which drops the end
+    // padding; it must not also have been cut at keepTo already.
+    const file = mp3(400);
+    serve(file);
+    const playable = 400 * 1152 - 1105 - 471;
+    const { c, t, events } = setup(file);
+    await t.prepare(0, playable / 44100, { exact: true });
+    t.play(null);
+    await playOut(c, () => events.includes('ended'));
+    expect(events).toContain('ended');
+    const total = nodes(c)
+      .filter((n) => n.start.mock.calls.length)
+      .reduce((a, n) => a + (n.buffer as unknown as { length: number }).length, 0);
+    expect(total).toBe(playable);
+  });
+
+  it('reports a failed download as an error', async () => {
+    const file = mp3(800);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_u: string, init?: RequestInit) => {
+        const m = /bytes=(\d+)-(\d+)/.exec((init!.headers as Record<string, string>).Range)!;
+        if (+m[1] > 0) throw new TypeError('offline');
+        return new Response(file.slice(0, +m[2] + 1), { status: 206 });
+      })
+    );
+    const { c, t, events } = setup(file);
+    await t.prepare(0, null);
+    t.play(null);
+    await playOut(c, () => events.some((e) => e.startsWith('error:')));
+    expect(events.some((e) => e.startsWith('error:'))).toBe(true);
+  });
+});

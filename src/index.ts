@@ -15,6 +15,7 @@ export type {
   TrackMetadata,
   PlaybackType,
   WebAudioLoadingState,
+  StreamingTrackInfo,
 } from './types';
 
 // Default export for convenience: import Gapless from 'gapless.js'

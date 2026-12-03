@@ -379,6 +379,26 @@ The fetch/decode pipeline is modeled as a `FetchDecodeMachine` child actor, spaw
 
 This replaces the previous approach of manual `AbortController` and `_startLoad()` method — all pipeline state is now managed declaratively by the machine.
 
+### STREAMING playback method (experimental)
+
+`playbackMethod: 'STREAMING'` plays MP3s on the AudioContext clock from the first sample, with no `<audio>` element and no full decode (`src/streaming/`, `src/StreamTrack.ts`). Queue creates a `StreamTrack` (a `Track` subclass) per entry; it presents the usual Track surface (always `'WEBAUDIO'`, an exact end time once the frame count is known), so gapless and crossfade scheduling are Queue's own.
+
+```
+TrackSource (one sequential Range download per file, shared by its clips:
+             frame index + capped compressed cache, retries with backoff)
+  → decoder (WebCodecs AudioDecoder 'mp3', else mpg123 WASM in a worker)
+  → gapless trim (LAME delay + 529, padding − 529; WebKit's decoder strips/flushes the 529 itself)
+  → resampler to the context rate (fed from the file-start sample grid)
+  → ~1 s AudioBuffers, each started on a whole context frame where the last ends
+```
+
+- A run starts once `startSec` (1 s) is decoded. If audio runs out it stalls (reported through `onBuffering`), and resumes after `rebufferSec` (2.5 s): never by shifting the timeline under a scheduled transition.
+- Seeks inside the download are exact; far past it the Xing TOC estimates a byte (error up to ~2 s in VBR files), corrected once the download catches up.
+- Rate is fixed at 1 (`setPlaybackRate` is ignored with a debug note).
+- A file it can't stream (not MP3, no Range support, failed probe, no decoder) plays HYBRID; a download that fails for good after retries falls back to HYBRID from where it was and reports `onError`.
+- Files without a LAME tag can't be trimmed exactly: their joins are reported as not gapless (`TrackInfo.streaming.gaplessExact`).
+- Measurement harness: `bench/streaming/`.
+
 ### AudioContext — Singleton
 
 All tracks share a single `AudioContext` (created lazily on first user gesture via `resumeAudioContext()`). This is essential — `AudioContext.currentTime` must be a shared clock for gapless scheduling to work.
