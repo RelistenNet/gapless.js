@@ -112,6 +112,40 @@ describe("playbackMethod 'STREAMING'", () => {
     expect(endChanged).toHaveBeenCalledWith(t);
   });
 
+  it("an unloaded track's aborted prepare is not a failure: no fallback, no download", async () => {
+    // Unloading aborts the pending Range probe, which rejects prepare(). That
+    // is the cancellation working, not streaming failing: falling back here
+    // would start a whole-file HYBRID download for a track just unloaded.
+    const errors: Error[] = [];
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3'],
+      playbackMethod: 'STREAMING',
+      onError: (e) => errors.push(e),
+    });
+    const t = tracksOf(q)[1];
+    let fail!: (e: unknown) => void;
+    const engine = {
+      endTime: null,
+      currentFileTime: null,
+      runStartFileTime: null,
+      source: { info: null },
+      prepare: vi.fn(() => new Promise<void>((_r, rej) => (fail = rej))),
+      play: vi.fn(),
+      pause: vi.fn(),
+      destroy: vi.fn(),
+    };
+    const tt = t as unknown as { _engine: unknown; _source: unknown; _prepare(): Promise<void> };
+    tt._engine = engine;
+    tt._source = { url: 'b.mp3', info: null, release: vi.fn(), destroy: vi.fn() };
+    void tt._prepare();
+    expect(t.unload()).toBe(true);
+    fail(new DOMException('The operation was aborted.', 'AbortError'));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(t.streamingFellBack).toBe(false);
+    expect(errors).toHaveLength(0);
+    expect((t.audio as unknown as MockAudioElement).preload).not.toBe('auto');
+  });
+
   it('reports streaming state in TrackInfo', () => {
     const q = new Queue({ tracks: ['a.mp3'], playbackMethod: 'STREAMING' });
     expect(q.currentTrack?.streaming).toEqual({

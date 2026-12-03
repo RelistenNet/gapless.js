@@ -148,6 +148,10 @@ export class StreamTrack extends Track {
       },
       (e: unknown) => {
         done();
+        // Superseded (unloaded, destroyed, prepared again): its failure is
+        // the cancellation, or belongs to a run nobody wants. Falling back
+        // would download a track just let go, or destroy its replacement.
+        if (gen !== this._gen || this._fallback) return;
         this._fallBack(e);
       }
     );
