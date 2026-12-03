@@ -179,6 +179,26 @@ export class TailHoldback {
     return out;
   }
 
+  /**
+   * End of stream: everything still held except its last `drop` samples
+   * (n by default; more or less if the decoder's tail turned out longer).
+   */
+  finish(drop = this.n): Float32Array[] {
+    const keep = Math.max(0, this.heldLen - drop);
+    const ch = this.held[0]?.length ?? 0;
+    const out = Array.from({ length: ch }, () => new Float32Array(keep));
+    let at = 0;
+    for (const piece of this.held) {
+      if (at >= keep) break;
+      const take = Math.min(piece[0].length, keep - at);
+      for (let c = 0; c < ch; c++) out[c].set(piece[c].subarray(0, take), at);
+      at += take;
+    }
+    this.held = [];
+    this.heldLen = 0;
+    return out;
+  }
+
   /** Samples currently held. */
   get length(): number {
     return this.heldLen;

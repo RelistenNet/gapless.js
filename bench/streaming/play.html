@@ -1,0 +1,163 @@
+<!doctype html><meta charset="utf-8"><title>streaming vs current</title>
+<button id="go" style="font-size:24px">Run</button><pre id="log"></pre>
+<script type="module">
+// Plays real files through either the streaming prototype or the current
+// library (Queue: HTML5 → crossover → Web Audio), records the final mix with
+// exact context frames, and uploads it for offline analysis (analyze.mjs).
+const logEl = document.getElementById('log');
+const log = (...a) => { logEl.textContent += a.join(' ') + '\n'; console.log(...a); };
+const P = new URLSearchParams(location.search);
+const B = P.get('b');
+const test = P.get('test') ?? 'play';
+const net = P.get('net') ?? 'fast';
+const netQ = net === 'slow' ? `kbps=${P.get('kbps') ?? 1500}&lat=${P.get('lat') ?? 40}` : '';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Route everything sent to the destination through a tap we record.
+const RealCtx = window.AudioContext;
+let ctx, rec;
+class TapCtx extends RealCtx {
+  constructor(...a) {
+    super(...a);
+    ctx = this;
+    const real = super.destination;
+    this._tap = new GainNode(this);
+    this._tap.connect(real);
+    Object.defineProperty(this, 'destination', { get: () => this._tap });
+  }
+}
+window.AudioContext = TapCtx;
+const blocks = [], skips = [];
+async function ensureCtx(Gapless) {
+  if (!ctx) await Gapless.Queue.prototype.resumeAudioContext.call({});
+  if (ctx.state !== 'running') await ctx.resume();
+  if (!rec) {
+    await ctx.audioWorklet.addModule('recorder2.js');
+    rec = new AudioWorkletNode(ctx, 'rec2', { numberOfInputs: 1, numberOfOutputs: 0 });
+    rec.port.onmessage = (e) => (e.data.skip !== undefined ? skips.push([e.data.at, e.data.skip]) : blocks.push(e.data));
+    ctx._tap.connect(rec);
+  }
+}
+function grab(from, n) {
+  const out = new Float32Array(n);
+  for (const b of blocks) {
+    const a = Math.max(from, b.from), e = Math.min(from + n, b.from + b.data.length);
+    for (let f = a; f < e; f++) out[f - from] = b.data[f - b.from];
+  }
+  return out;
+}
+async function waitFrames(until) { while ((blocks.at(-1)?.from ?? 0) + (blocks.at(-1)?.data.length ?? 0) < until) await sleep(50); }
+function pruneBefore(f) { while (blocks.length && blocks[0].from + blocks[0].data.length < f) blocks.shift(); }
+
+let longTaskMs = 0, longTasks = 0, sawHidden = false;
+document.addEventListener('visibilitychange', () => { if (document.hidden) sawHidden = true; });
+try { new PerformanceObserver((l) => { for (const e of l.getEntries()) { longTaskMs += e.duration; longTasks++; } }).observe({ entryTypes: ['longtask'] }); } catch {}
+
+const Gapless = await import('/gapless.bundle.mjs');
+const Streaming = await import('/streaming.bundle.mjs');
+
+/** Make a player with a common interface for either implementation. */
+function makePlayer(mode, urls, events) {
+  if (mode === 'current') {
+    const q = new Gapless.Queue({ tracks: urls, onDebug: (m) => events.push([ctx.currentTime, m]) });
+    return {
+      play: () => q.play(), seek: (t) => q.seek(t), pause: () => q.pause(),
+      get currentTime() { return q.currentTrack?.currentTime ?? 0; },
+      get index() { return q.currentTrackIndex; },
+      extra() {
+        const tr = q._tracks ?? [];
+        const bufs = tr.map((t) => t.audioBuffer).filter(Boolean);
+        return { decodedBytesHeld: bufs.reduce((a, b) => a + b.length * b.numberOfChannels * 4, 0), playbackType: q.currentTrack?.playbackType };
+      },
+      destroy: () => q.destroy(),
+    };
+  }
+  const decoder = mode.replace('stream-', '');
+  const chunks = [];
+  const p = new Streaming.StreamingPlayer({
+    tracks: urls, ctx, decoder, indexWholeFile: P.get('index') !== '0',
+    onDebug: (m) => events.push([ctx.currentTime, m]),
+    onChunkScheduled: (f, n) => chunks.push([f, n]),
+  });
+  return {
+    play: () => p.play(), seek: (t) => p.seek(t), pause: () => p.pause(),
+    get currentTime() { return p.currentTime; },
+    get index() { return p.currentIndex; },
+    extra() { const s = p.stats(); return { stats: s, decodedBytesHeld: s.heldBytes, maxDecodedBytesHeld: s.maxHeldBytes, chunks, exact: p.currentTrack?.positionExact }; },
+    destroy: () => p.destroy(),
+  };
+}
+
+const modes = (P.get('modes') ?? 'stream-webcodecs,stream-wasm,current').split(',');
+const files = (P.get('files') ?? 't02,betty02').split(',');
+const reps = +(P.get('reps') ?? 1);
+const dur = +(P.get('dur') ?? 30);
+const seekTargets = [137.3, 402.9, 61.7, 288.4, 455.1, 219.8];
+const plan = [['warmup']];
+for (let r = 0; r < reps; r++) for (const f of files) for (const m of modes) plan.push([m, f, r]);
+window.__remaining = plan.length;
+window.__planLength = plan.length;
+
+async function trial(mode, file, rep) {
+  const sr = ctx.sampleRate;
+  const events = [];
+  const q = netQ ? `?${netQ}&n=${Math.random()}` : `?n=${Math.random()}`;
+  let urls = [`/media/${file}.mp3${q}`];
+  if (test === 'gapless') urls = [`/media/splitA.mp3${q}`, `/media/splitB.mp3${q}`];
+  if (test === 'pair') urls = [`/media/t02.mp3${q}`, `/media/betty02.mp3${q}`];
+  longTaskMs = 0; longTasks = 0; sawHidden = document.hidden;
+  const clickFrame = Math.round(ctx.currentTime * sr);
+  const clickPerf = performance.now();
+  const player = makePlayer(mode, urls, events);
+  player.play();
+  const meta = { kind: 'play', test, net, indexWholeFile: P.get('index') !== '0', browser: B, mode, file: test === 'gapless' ? 'splitAB' : test === 'pair' ? 'pair' : file, rep, sr, clickFrame };
+  let recFrom = clickFrame, recLen = Math.round(dur * sr);
+  if (test === 'seek') {
+    await sleep(4000);
+    const T = seekTargets[rep % seekTargets.length];
+    meta.seekTo = T;
+    meta.seekFrame = Math.round(ctx.currentTime * sr);
+    player.seek(T);
+    await sleep(5000);
+    meta.reported = { frame: Math.round(ctx.currentTime * sr), time: player.currentTime, exact: player.extra().exact };
+    recFrom = meta.seekFrame - sr; recLen = 8 * sr;
+  } else if (test === 'pair') {
+    await sleep(3000);
+    meta.seekTo = 533.13 - 6;
+    meta.seekFrame = Math.round(ctx.currentTime * sr);
+    player.seek(meta.seekTo);
+    recFrom = meta.seekFrame; recLen = 14 * sr;
+  }
+  await waitFrames(recFrom + recLen);
+  meta.extra = player.extra();
+  meta.visibility = document.visibilityState;
+  meta.sawHidden = sawHidden;
+  meta.index = player.index;
+  meta.longTaskMs = Math.round(longTaskMs); meta.longTasks = longTasks;
+  meta.wallMs = Math.round(performance.now() - clickPerf);
+  meta.events = events.filter(([, m]) => /crossover|underrun|estimated|next track|skipping|schedul|failed|error|first pcm|flushed/i.test(m)).slice(0, 40).map(([t, m]) => [+(t * sr).toFixed(0), m.slice(0, 200)]);
+  meta.recFrom = recFrom; meta.recLen = recLen;
+  meta.quantumSkips = skips.filter(([at]) => at >= recFrom && at < recFrom + recLen);
+  player.destroy();
+  const name = `${B}-${test}-${net}-${mode}-${meta.file}-${rep}-${Date.now()}.f32`;
+  meta.rec = name;
+  await fetch(`/upload?name=${name}`, { method: 'POST', body: grab(recFrom, recLen) });
+  await fetch('/result', { method: 'POST', body: JSON.stringify(meta) });
+  pruneBefore(Math.round(ctx.currentTime * sr) - 2 * sr);
+  log(JSON.stringify({ ...meta, events: meta.events.length, extra: { ...meta.extra, chunks: meta.extra.chunks?.length } }).slice(0, 600));
+  await sleep(500);
+}
+
+let busy = false;
+document.getElementById('go').onclick = async () => {
+  if (busy || !plan.length) return;
+  busy = true;
+  const p = plan.shift();
+  try {
+    await ensureCtx(Gapless);
+    if (p[0] !== 'warmup') await trial(...p);
+    else await sleep(500);
+  } catch (e) { log('ERR ' + p + ' ' + e.stack); }
+  busy = false; window.__remaining = plan.length; if (!plan.length) window.__done = true;
+};
+</script>

@@ -11,7 +11,13 @@
 // point. Its output sample n plays at context frame t0Frame + n.
 // ---------------------------------------------------------------------------
 
-import { FrameSplitter, findFrameSync, id3v2Size, parseStreamStart } from './mp3';
+import {
+  FrameSplitter,
+  findFrameSync,
+  id3v2Size,
+  parseStreamStart,
+  MP3_DECODER_DELAY,
+} from './mp3';
 import type { StreamInfo } from './mp3';
 import { RangeStream } from './RangeStream';
 import type { FetchStats } from './RangeStream';
@@ -162,10 +168,15 @@ class Run {
   pausedAt: number | null = null;
   /** Holds back the end trim (LAME padding) until the stream ends. */
   tail: TailHoldback;
+  endTrim: number;
   /** Where an estimated seek landed (byte, frame index we took it for). */
   landing: { byte: number; frame: number } | null = null;
   /** Correction (file-rate samples) to reported time, once the index shows where we really landed. */
   timeShift = 0;
+  /** Decoded samples received (diagnostics). */
+  rawSeen = 0;
+  /** Frames fed to the decoder (diagnostics). */
+  framesFed = 0;
   wake: (() => void) | null = null;
 
   constructor(
@@ -181,7 +192,9 @@ class Run {
     this.exact = exact;
     this.nextFrame = firstFrame;
     this.resampler = resampler;
-    this.tail = new TailHoldback(endTrim);
+    // Room for a decoder that flushes its 529-sample priming at the end (WebKit).
+    this.tail = new TailHoldback(endTrim + MP3_DECODER_DELAY);
+    this.endTrim = endTrim;
   }
 }
 
@@ -570,6 +583,7 @@ export class StreamingTrack {
           indexed.push({ ...f, index: idx });
         }
         this.stats.mainThreadMs += performance.now() - t0;
+        run.framesFed += indexed.length;
         if (indexed.length) dec.decode(indexed);
         if (performance.now() - lastYield > 8) {
           await yieldTask();
@@ -581,8 +595,15 @@ export class StreamingTrack {
       if (final) {
         await dec.flush();
         if (run.cancelled) return;
+        this.debug(
+          `streaming: decoder flushed: ${run.framesFed} frames in, ${run.rawSeen} samples out ` +
+            `(${run.rawSeen - run.framesFed * info.samplesPerFrame} vs frames × spf)`
+        );
         run.inputDone = true;
         const t1 = performance.now();
+        // Release the held tail, minus the padding (and any decoder tail).
+        const last = run.tail.finish(run.endTrim + dec.tailExtra);
+        if (last[0]?.length) this.appendOut(run, run.resampler.push(last));
         this.appendOut(run, run.resampler.push(this.emptyPlanes(), true));
         this.stats.mainThreadMs += performance.now() - t1;
         run.outTotal = run.outCut + run.pendingLen;
@@ -610,6 +631,12 @@ export class StreamingTrack {
     const t0 = performance.now();
     const blockStart = pcm.rawStart;
     const len = pcm.channels[0].length;
+    run.rawSeen += len;
+    if (run.rawSeen === len) {
+      this.debug(
+        `streaming: first pcm block rawStart=${blockStart} len=${len} keepFrom=${run.keepFrom}`
+      );
+    }
     // Start trim here; the end trim is held back until the stream ends.
     const [a, b] = keepSlice(blockStart, len, run.keepFrom, Infinity);
     if (b > a) {

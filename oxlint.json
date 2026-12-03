@@ -4,7 +4,7 @@
     "./node_modules/@switz/lint-config/oxlint.json",
     "./node_modules/@switz/lint-config/oxlint.react.json"
   ],
-  "ignorePatterns": ["dist", "demo/.timber", "src/gapless.js"],
+  "ignorePatterns": ["dist", "demo/.timber", "src/gapless.js", "bench"],
   "overrides": [
     {
       "files": ["tests/**"],

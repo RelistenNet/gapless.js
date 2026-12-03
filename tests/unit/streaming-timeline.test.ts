@@ -132,6 +132,19 @@ describe('TailHoldback', () => {
       expect(h.length).toBe(1327);
     }
   });
+  it('finish() releases the held tail minus what the decoder added at the end', () => {
+    const h = new TailHoldback(1327 + 529);
+    const all = Float32Array.from({ length: 5000 }, (_, i) => i);
+    const out = [...h.push([all])[0]];
+    // A decoder that flushes its 529-sample priming at the end (WebKit): drop padding + 529.
+    out.push(...h.finish(1327 + 529)[0]);
+    expect(out).toEqual(Array.from(all.subarray(0, 5000 - 1327 - 529)));
+    const h2 = new TailHoldback(1327 + 529);
+    const out2 = [...h2.push([all])[0], ...h2.finish(1327)[0]];
+    expect(out2).toEqual(Array.from(all.subarray(0, 5000 - 1327)));
+    expect(h2.length).toBe(0);
+  });
+
   it('passes through with n = 0', () => {
     const x = [Float32Array.of(1, 2, 3)];
     expect(new TailHoldback(0).push(x)).toBe(x);

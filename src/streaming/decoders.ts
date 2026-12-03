@@ -44,6 +44,12 @@ export interface FrameDecoder {
   readonly pending: number;
   /** Main-thread milliseconds this decoder has used (decoding or copying output). */
   readonly busyMs: number;
+  /**
+   * Samples this decoder emits past the stream's raw end (raw N × spf): 529
+   * for one that strips its priming at the start and flushes it at the end
+   * (WebKit), 0 otherwise. Known after the first output.
+   */
+  readonly tailExtra: number;
   close(): void;
   onOutput: (pcm: DecodedPcm) => void;
   onError: (e: Error) => void;
@@ -185,6 +191,10 @@ class WebCodecsDecoder implements FrameDecoder {
     return this.inFlight.length;
   }
 
+  get tailExtra(): number {
+    return this.cumulative ? PRIMING_STRIPPED_SHIFT : 0;
+  }
+
   decode(frames: IndexedFrame[]): void {
     const t0 = performance.now();
     const Chunk = wc().EncodedAudioChunk;
@@ -258,6 +268,7 @@ class WasmDecoder implements FrameDecoder {
   private generation = 0;
   /** Milliseconds spent in decodeFrames (main-thread cost). */
   busyMs = 0;
+  readonly tailExtra = 0;
 
   constructor(dec: MpegDecoderLike, channels: number, spf: number) {
     this.dec = dec;
