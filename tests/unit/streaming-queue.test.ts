@@ -200,6 +200,22 @@ describe("playbackMethod 'STREAMING'", () => {
     preload.mockRestore();
   });
 
+  it("holds the next track's preload until the current one has buffered its start", () => {
+    // Its first requests would otherwise compete with the start the listener
+    // is waiting for (HYBRID has the same gate while its buffer decodes).
+    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], playbackMethod: 'STREAMING' });
+    const [a, b] = tracksOf(q);
+    const preload = vi.spyOn(b, 'preload').mockImplementation(() => {});
+    const aa = a as unknown as { _playing: boolean; _loading: string };
+    aa._playing = true;
+    aa._loading = 'LOADING';
+    (q as unknown as { _preloadAhead(t: unknown): void })._preloadAhead(a);
+    expect(preload).not.toHaveBeenCalled();
+    aa._loading = 'LOADED'; // its start is buffered: TRACK_LOADED re-runs this
+    (q as unknown as { _preloadAhead(t: unknown): void })._preloadAhead(a);
+    expect(preload).toHaveBeenCalled();
+  });
+
   it('reports streaming state in TrackInfo', () => {
     const q = new Queue({ tracks: ['a.mp3'], playbackMethod: 'STREAMING' });
     expect(q.currentTrack?.streaming).toEqual({

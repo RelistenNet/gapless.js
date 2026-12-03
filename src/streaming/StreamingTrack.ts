@@ -99,6 +99,12 @@ interface Chunk {
 }
 
 const RANGE_SIZES = [64 * 1024, 256 * 1024];
+/**
+ * A start scheduled further ahead than this (s) downloads only its preload
+ * until this long before it. Generous: a hidden tab checks about once a
+ * minute.
+ */
+const FULL_DOWNLOAD_BEFORE_SEC = 60;
 /** Frames handed to the decoder per batch, between yields. */
 const BATCH_FRAMES = 48;
 
@@ -119,6 +125,11 @@ function yieldTask(): Promise<void> {
 
 class Run {
   cancelled = false;
+  /**
+   * Context time from which the whole file may download (a start scheduled
+   * further ahead holds only its preload until then); null once it may.
+   */
+  fullDownloadAt: number | null = null;
   /** Context frame where output sample 0 plays; null until it is first started. */
   t0Frame: number | null = null;
   /** First raw sample played. */
@@ -407,10 +418,28 @@ export class StreamingTrack {
   play(atFrame: number | null = null): void {
     const r = this.run;
     if (!r) return;
-    this.source.allowUpTo(Infinity, this);
+    // A start scheduled minutes ahead (the queue schedules the next track as
+    // soon as the current one's end is known) keeps to its preload until
+    // shortly before it: downloading it all now would take half the link
+    // from the track that is playing. The pump lifts the limit in time.
+    const startsIn = atFrame === null ? 0 : atFrame / this.rate - this.ctx.currentTime;
+    if (startsIn > FULL_DOWNLOAD_BEFORE_SEC) {
+      r.fullDownloadAt = this.ctx.currentTime + startsIn - FULL_DOWNLOAD_BEFORE_SEC;
+    } else {
+      r.fullDownloadAt = null;
+      this.source.allowUpTo(Infinity, this);
+    }
     if (r.pausedAt === null) return;
     r.startAt = atFrame;
     this.maybeStart(r);
+  }
+
+  /** A scheduled start is near (see play()): let the whole file download now. */
+  private liftDownloadLimitIfDue(r: Run): void {
+    if (r.fullDownloadAt === null || this.ctx.currentTime < r.fullDownloadAt) return;
+    r.fullDownloadAt = null;
+    this.debug(`streaming: start is near: downloading the rest`);
+    this.source.allowUpTo(Infinity, this);
   }
 
   /** Play from the start of a prepared run when it is ready, or now if it already is. */
@@ -580,6 +609,7 @@ export class StreamingTrack {
     for (;;) {
       if (run.cancelled) return;
       while (!run.cancelled && this.enoughAhead(run, dec)) {
+        this.liftDownloadLimitIfDue(run);
         // Paused with enough buffered: stop holding the shared cache back
         // for a reader that plays (another clip of this file).
         if (run.pausedAt !== null) this.source.idle(this);

@@ -382,6 +382,28 @@ describe('StreamingTrack', () => {
     expect(total).toBe(playable);
   });
 
+  it("a start scheduled far ahead doesn't download the whole track now", async () => {
+    // The queue schedules the next track's gapless start as soon as the
+    // current one's end is known (minutes ahead). Until shortly before it
+    // starts, it should hold only its preload, not take half the link from
+    // the track that is playing.
+    const file = mp3(20000);
+    serve(file);
+    const { c, t, src } = setup(file);
+    await t.prepare(0, null, { exact: true });
+    const rate = 44100;
+    const startIn = 300; // s
+    t.play(
+      Math.round((c as unknown as { currentTime: number }).currentTime * rate) + startIn * rate
+    );
+    await new Promise((r) => setTimeout(r, 400));
+    const held = src.index.count;
+    expect(held).toBeLessThan(3000); // the preload (plus a range's overshoot), not the file
+    // Within the window before its start: now it downloads the rest.
+    advanceTime(startIn - 30);
+    await vi.waitFor(() => expect(src.index.count).toBeGreaterThan(held + 5000), { timeout: 3000 });
+  });
+
   it('reports a failed download as an error', async () => {
     const file = mp3(800);
     vi.stubGlobal(
