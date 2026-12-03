@@ -132,10 +132,10 @@ async function playOut(c: Ctx, until: () => boolean): Promise<void> {
   }
 }
 
-function setup(_file: Uint8Array) {
+function setup(_file: Uint8Array, o: { cacheBytes?: number } = {}) {
   const c = ctx();
   const events: string[] = [];
-  const src = new TrackSource({ url: 'x', retryDelays: [0] });
+  const src = new TrackSource({ url: 'x', retryDelays: [0], cacheBytes: o.cacheBytes });
   const t = new StreamingTrack({
     source: src,
     ctx: c as unknown as AudioContext,
@@ -205,6 +205,42 @@ describe('StreamingTrack', () => {
       (globalThis as unknown as { _mockAudioContext: { currentTime: number } })._mockAudioContext
         .currentTime
     );
+  });
+
+  it("gets ready at a clip start past the compressed cache's capacity", async () => {
+    // The cache holds ~200 frames; the clip starts at frame 15000. The reader
+    // must say where it reads from before waiting, or nothing before it can
+    // be evicted and the download waits for room forever.
+    const file = mp3(20000);
+    serve(file);
+    const { t, events } = setup(file, { cacheBytes: 200 * 417 });
+    await t.prepare((15000 * 1152) / 44100, null, { exact: true });
+    await vi.waitFor(() => expect(events).toContain('ready'), { timeout: 3000 });
+  });
+
+  it('ends a run started exactly at the end of the track (nothing left to play)', async () => {
+    // A seek to the very end: the run decodes nothing, schedules no chunk,
+    // so no chunk's end can report the track ended. It must end anyway.
+    const file = mp3(400);
+    serve(file);
+    const { t, events } = setup(file);
+    const end = (400 * 1152 - 1105 - 471) / 44100; // the track's exact duration
+    await t.prepare(end, null, { exact: true });
+    t.play(null);
+    await vi.waitFor(() => expect(events).toContain('ended'), { timeout: 2000 });
+    expect(events.filter((e) => e === 'ended')).toHaveLength(1);
+  });
+
+  it('ends a prepared empty run when it is played later', async () => {
+    const file = mp3(400);
+    serve(file);
+    const { t, events } = setup(file);
+    const end = (400 * 1152 - 1105 - 471) / 44100;
+    await t.prepare(end, null, { exact: true });
+    await vi.waitFor(() => expect(events).toContain('ready'));
+    expect(events).not.toContain('ended');
+    t.play(null);
+    await vi.waitFor(() => expect(events).toContain('ended'));
   });
 
   it('reports a failed download as an error', async () => {

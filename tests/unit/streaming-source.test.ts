@@ -200,6 +200,26 @@ describe('TrackSource', () => {
     expect(src.index.at(10)).toBe(417 + 10 * 417);
   });
 
+  it('reaches a frame far past a full cache once the reader says it reads from there', async () => {
+    // A clip starting past the cache's capacity: until the reader moves its
+    // read position up, nothing before it can be evicted, and the download
+    // waits for room forever.
+    serve(mp3(20000)); // ~8 MB: many range reads
+    const src = new TrackSource({ url: 'x', cacheBytes: 200 * 417 });
+    await src.open();
+    src.allowUpTo(Infinity);
+    const reader = {};
+    src.setReadFrame(0, reader);
+    await new Promise((r) => setTimeout(r, 50));
+    const stalledAt = src.index.count;
+    await new Promise((r) => setTimeout(r, 50));
+    expect(src.index.count).toBe(stalledAt); // no progress: the cache is full
+    expect(stalledAt).toBeLessThan(15000);
+    src.setReadFrame(15000, reader);
+    await vi.waitFor(() => expect(src.index.count).toBeGreaterThan(15000));
+    expect(src.frame(15000)).not.toBeNull();
+  });
+
   it('refuses what it cannot stream', async () => {
     serve(mp3(50), { ranges: false });
     await expect(new TrackSource({ url: 'x' }).open()).rejects.toBeInstanceOf(

@@ -464,6 +464,14 @@ export class StreamingTrack {
     for (const c of r.chunks) this.schedule(r, c, Math.max(0, p - c.outPos));
     this.cutChunks(r);
     r.wake?.();
+    // Nothing left to play (a start at the very end): no chunk will end to
+    // say the track did, so say it now (after this call, not inside it).
+    if (r.inputDone && r.outTotal !== null && p >= r.outTotal && !r.ended) {
+      r.ended = true;
+      queueMicrotask(() => {
+        if (!r.cancelled && this.run === r && !this.destroyed) this.cb.onEnded();
+      });
+    }
   }
 
   private stopNodes(r: Run): void {
@@ -565,6 +573,10 @@ export class StreamingTrack {
         if (i > lastFrame) {
           eof = true;
         } else {
+          // Say where this reads from before waiting: the source evicts only
+          // frames behind its readers, so a start past a full cache (a clip
+          // deep into a long file) would otherwise wait for room forever.
+          this.source.setReadFrame(i, this);
           await this.source.waitFor(i);
           if (run.cancelled) return;
           const idx = this.source.index;
