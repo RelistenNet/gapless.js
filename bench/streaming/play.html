@@ -67,7 +67,11 @@ class TapCtx extends RealCtx {
     ctx = this;
     const real = super.destination;
     this._tap = new GainNode(this);
-    this._tap.connect(real);
+    // Muted by default (?sound=1 to hear it): a zero gain after the tap. The
+    // recorder listens to the tap, before it, so what is measured is unchanged.
+    this._mute = new GainNode(this, { gain: P.get('sound') === '1' ? 1 : 0 });
+    this._tap.connect(this._mute);
+    this._mute.connect(real);
     Object.defineProperty(this, 'destination', { get: () => this._tap });
   }
 }
@@ -175,7 +179,7 @@ async function trial(mode, file, rep) {
   livePlayer = player; liveMode = mode;
   setNow(`Trial ${plan.length ? __planLength - plan.length - 1 : __planLength - 1} of ${__planLength - 1}: <span class=mode>${MODE_LABEL[mode]}</span>, file <b>${file}</b> — playing and recording${test === 'play' ? ` ${dur} s` : ''}…`);
   player.play();
-  const meta = { kind: 'play', test, net, crossfade: xfade, ctxRate: ctx.sampleRate, indexWholeFile: P.get('index') !== '0', browser: B, mode, file: test === 'gapless' ? 'splitAB' : test === 'pair' ? 'pair' : test === 'clips' ? 't02' : file, rep, sr, clickFrame };
+  const meta = { kind: 'play', test, net, muted: P.get('sound') !== '1', crossfade: xfade, ctxRate: ctx.sampleRate, indexWholeFile: P.get('index') !== '0', browser: B, mode, file: test === 'gapless' ? 'splitAB' : test === 'pair' ? 'pair' : test === 'clips' ? 't02' : file, rep, sr, clickFrame };
   let recFrom = clickFrame, recLen = Math.round(dur * sr);
   if (test === 'seek') {
     await sleep(4000);

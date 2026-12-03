@@ -17,6 +17,7 @@ for (const [k, g] of [...groups].sort()) {
     o.lagJumps = g.map((r) => r.lagJumps.map((j) => `${j.samples}@${j.atSec}`).join('|') || '0').join(',');
     o.seams = g.map((r) => r.seams ?? '-').join(',');
     o.seamResidMax = rng(f('seamResidMax'));
+    o.seamResidMaxAwayFromSkips = rng(f('seamResidMaxAwayFromSkips'));
     o.residBaseP99 = rng(f('residBaseP99'));
     o.clicks = g.map((r) => `${r.clicks}${r.clicksAtSeams ? `(${r.clicksAtSeams} at seams)` : ''}${r.crossoverSec !== undefined ? `[xo ${r.crossoverSec}s]` : ''}`).join(',');
     o.clickSecs = g.map((r) => r.clickSecs.join('/')).join(',');

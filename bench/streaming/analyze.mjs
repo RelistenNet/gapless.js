@@ -130,7 +130,7 @@ for (const r of lines) {
   let x;
   try { x = loadRec(r.rec); } catch { continue; }
   const sr = r.sr;
-  const res = { browser: r.browser, test: r.test, net: r.net, ctxRate: r.ctxRate, crossfade: r.crossfade, idx: r.indexWholeFile, mode: r.mode, file: r.file, rep: r.rep, dur: Math.round(r.recLen / r.sr) };
+  const res = { muted: !!r.muted, browser: r.browser, test: r.test, net: r.net, ctxRate: r.ctxRate, crossfade: r.crossfade, idx: r.indexWholeFile, mode: r.mode, file: r.file, rep: r.rep, dur: Math.round(r.recLen / r.sr) };
   if (r.test === 'play' || r.test === 'gapless' || r.test === 'clips') {
     const y = ref(r.file);
     // Onset: where in the recording does the reference's first audible sample land?
@@ -172,6 +172,11 @@ for (const r of lines) {
       res.seamResidMedian = +median(sv).toExponential(2);
       res.seamResidMax = +Math.max(...sv).toExponential(2);
       res.seamsAboveBaseP99 = sv.filter((v) => v > res.residBaseP99).length;
+      // The same, leaving out seams within 256 frames of a render-quantum anomaly (recorder gap).
+      const skipAt = (r.quantumSkips ?? []).map(([a]) => a - r.recFrom);
+      const clean = seamPos.filter((c) => !skipAt.some((a) => Math.abs(a - c) < 256));
+      const cv = clean.map((c) => residualAt(x, y, lagAt(c), c)).filter((v) => !isNaN(v));
+      res.seamResidMaxAwayFromSkips = cv.length ? +Math.max(...cv).toExponential(2) : null;
     }
     if (r.test === 'gapless' || r.test === 'clips') {
       // Lag just before vs just after the join (content 20 s for splitA→B, 110 s for the clips).
