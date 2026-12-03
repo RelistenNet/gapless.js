@@ -66,6 +66,52 @@ describe("playbackMethod 'STREAMING'", () => {
     expect(q.currentTrack?.streaming?.active).toBe(false);
   });
 
+  /** A StreamTrack playing on a fake engine whose prepare() the test finishes. */
+  function playingOnFakeEngine() {
+    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], playbackMethod: 'STREAMING' });
+    const t = tracksOf(q)[0];
+    let finish!: () => void;
+    const engine = {
+      endTime: 50 as number | null,
+      currentFileTime: 10,
+      runStartFileTime: 0,
+      source: { info: null },
+      prepare: vi.fn(() => new Promise<void>((r) => (finish = r))),
+      play: vi.fn(),
+      pause: vi.fn(),
+      destroy: vi.fn(),
+    };
+    const tt = t as unknown as { _engine: unknown; _playing: boolean; _scheduledStart: unknown };
+    tt._engine = engine;
+    tt._playing = true;
+    tt._scheduledStart = null;
+    const endChanged = vi.spyOn(q, 'onEndTimeChanged');
+    return { q, t, engine, finish: () => finish(), endChanged };
+  }
+
+  it('a seek while playing makes the end time unknown at once, until the new run is in place', async () => {
+    // The queue reschedules the next track straight after seeking: it must
+    // not see the old run's end time while the new one is being prepared.
+    const { t, engine, finish, endChanged } = playingOnFakeEngine();
+    expect(t.playbackEndContextTime).toBe(50);
+    t.seek(100);
+    expect(engine.prepare).toHaveBeenCalled();
+    expect(t.playbackEndContextTime).toBeNull();
+    expect(t.endTimePending).toBe(true);
+    await Promise.resolve(); // told after the queue's own seek handling
+    expect(endChanged).toHaveBeenCalledWith(t);
+    engine.endTime = 80; // the new run, once started
+    finish();
+    await vi.waitFor(() => expect(t.playbackEndContextTime).toBe(80));
+  });
+
+  it('falling back to HYBRID while playing tells the queue its end time changed', () => {
+    const { t, endChanged } = playingOnFakeEngine();
+    (t as unknown as { _fallBack(e: unknown): void })._fallBack(new Error('decoder died'));
+    expect(t.streamingFellBack).toBe(true);
+    expect(endChanged).toHaveBeenCalledWith(t);
+  });
+
   it('reports streaming state in TrackInfo', () => {
     const q = new Queue({ tracks: ['a.mp3'], playbackMethod: 'STREAMING' });
     expect(q.currentTrack?.streaming).toEqual({

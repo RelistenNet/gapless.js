@@ -57,6 +57,8 @@ export class StreamTrack extends Track {
   private _notifiedPreload = false;
   /** Bumped on every reposition: stale prepare() continuations are dropped. */
   private _gen = 0;
+  /** The _gen of a prepare() still in progress, or null. */
+  private _preparing: number | null = null;
 
   constructor(opts: ConstructorParameters<typeof Track>[0] & { streaming?: StreamTrackOptions }) {
     super(opts);
@@ -123,18 +125,31 @@ export class StreamTrack extends Track {
     const gen = ++this._gen;
     this._ready = false;
     this._loading = 'LOADING';
+    // Until the new run is in place the old one's end time is wrong: report
+    // none (the queue reschedules straight after a seek, before this
+    // resolves), and tell the queue, after whatever it is doing now.
+    const replacing = this._playing && engine.endTime !== null;
+    this._preparing = gen;
+    if (replacing) queueMicrotask(() => this._q.onEndTimeChanged?.(this));
     const at = this.clipStart + this._seek;
+    const done = () => {
+      if (this._preparing === gen) this._preparing = null;
+    };
     // Not about to play (preloading): wait for the download rather than
     // estimate a clip start from the TOC, so the join into it is exact.
     return engine.prepare(at, this.clipEnd, { exact: !this._playing }).then(
       () => {
+        done();
         if (gen !== this._gen || this._fallback) return;
         if (!engine.source.info?.xing?.encoderDelay && engine.source.info) {
           this._q.onDebug(`[${this.key}] no LAME tag: its joins are not sample-exact`);
         }
         if (this._playing && this._scheduledStart === null) engine.play(null);
       },
-      (e: unknown) => this._fallBack(e)
+      (e: unknown) => {
+        done();
+        this._fallBack(e);
+      }
     );
   }
 
@@ -185,6 +200,8 @@ export class StreamTrack extends Track {
     if (wasPlaying) {
       if (at > 0) super.seek(at);
       super.play();
+      // Its transition was timed from the streaming end: redo it for HYBRID.
+      this._q.onEndTimeChanged?.(this);
     } else if (pending) {
       this._playOnTakeOver = true;
       this._q.onEndTimeChanged?.(this);
@@ -417,14 +434,17 @@ export class StreamTrack extends Track {
 
   override get playbackEndContextTime(): number | null {
     if (this._fallback) return super.playbackEndContextTime;
-    if (!this._playing || this._buffering) return null;
+    if (!this._playing || this._buffering || this._preparing !== null) return null;
     return this._engine?.endTime ?? null;
   }
 
   override get endTimePending(): boolean {
     if (this._fallback) return false;
     // Playing but not (yet) on the clock: buffering, or waiting to start.
-    return this._playing && (this._buffering || this._engine?.endTime == null);
+    return (
+      this._playing &&
+      (this._buffering || this._preparing !== null || this._engine?.endTime == null)
+    );
   }
 
   override get gaplessExact(): boolean {
