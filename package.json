@@ -40,6 +40,7 @@
     "fmt:check": "oxfmt -c oxfmt.config.mjs --check ."
   },
   "dependencies": {
+    "mpg123-decoder": "^1.0.3",
     "xstate": "^5.33.4"
   },
   "devDependencies": {

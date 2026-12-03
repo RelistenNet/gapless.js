@@ -1,0 +1,186 @@
+// ---------------------------------------------------------------------------
+// Pure timeline math for the streaming prototype: which decoded samples to
+// keep (gapless trimming), where a seek lands, when each chunk plays, and when
+// to cut the next chunk. No Web Audio here, so it is unit-testable.
+// ---------------------------------------------------------------------------
+
+import { tocByteFor, tocFractionAt } from './mp3';
+import type { StreamInfo } from './mp3';
+
+/**
+ * The part of a decoded block worth keeping. The block starts at raw sample
+ * `blockStart` (frameIndex * samplesPerFrame: raw = counted from the first
+ * audio frame, decoder delay included) and is `len` long. Keep raw samples
+ * in [keepFrom, keepTo). Returns [from, to) indices into the block.
+ */
+export function keepSlice(
+  blockStart: number,
+  len: number,
+  keepFrom: number,
+  keepTo: number
+): [number, number] {
+  const from = Math.min(len, Math.max(0, keepFrom - blockStart));
+  const to = Math.max(from, Math.min(len, keepTo - blockStart));
+  return [from, to];
+}
+
+/** Raw sample index one past the last playable sample (end trim applied), or Infinity. */
+export function rawEnd(info: StreamInfo): number {
+  return info.totalFrames === null
+    ? Infinity
+    : info.totalFrames * info.samplesPerFrame - info.endTrim;
+}
+
+/** Raw sample index of track time `t` (seconds). */
+export function rawAt(info: StreamInfo, t: number): number {
+  return Math.round(t * info.sampleRate) + info.startTrim;
+}
+
+/**
+ * Frames decoded and thrown away before the first one we play after a cold
+ * start (seek): the bit reservoir can reach ~511 bytes back (2-3 frames at low
+ * bitrates) and the first frame lacks its MDCT overlap.
+ */
+export const SEEK_PREROLL_FRAMES = 3;
+
+export interface SeekPlan {
+  /** Byte to start fetching at (a frame boundary if exact, an estimate otherwise). */
+  byte: number;
+  /** Frame index the fetch starts at (estimated when !exact). */
+  frame: number;
+  /** First raw sample to play. */
+  keepFrom: number;
+  /** True if the landing position is known exactly (frame index known). */
+  exact: boolean;
+}
+
+/**
+ * Where to start fetching/decoding for a seek to `t`. With the frame's byte
+ * offset known (`frameOffsets`, from frames already parsed in order from the
+ * start), the seek is sample-exact. Otherwise the Xing TOC gives a byte
+ * estimate; the caller resyncs on a frame header there and calls
+ * estimateLanding with the byte it really landed on.
+ */
+export function planSeek(
+  info: StreamInfo,
+  t: number,
+  frameOffsets: { count: number; at(i: number): number }
+): SeekPlan | null {
+  const spf = info.samplesPerFrame;
+  const target = rawAt(info, Math.max(0, t));
+  const frame = Math.floor(target / spf);
+  const start = Math.max(0, frame - SEEK_PREROLL_FRAMES);
+  if (frame < frameOffsets.count) {
+    return { byte: frameOffsets.at(start), frame: start, keepFrom: target, exact: true };
+  }
+  const x = info.xing;
+  if (!x?.toc || !x.bytes || info.totalSamples === null) return null;
+  const dur = info.totalSamples / info.sampleRate;
+  const rel = tocByteFor(x.toc, x.bytes, Math.min(1, t / dur));
+  // frame -1: unknown until the caller lands on a frame (see estimateLanding).
+  return { byte: info.firstFrameOffset + rel, frame: -1, keepFrom: target, exact: false };
+}
+
+/**
+ * After an estimated seek resynced on the frame at `byte`: the frame index we
+ * take it to be, and the first raw sample to play (after the preroll).
+ */
+export function estimateLanding(
+  info: StreamInfo,
+  byte: number
+): { frame: number; keepFrom: number } {
+  const x = info.xing;
+  if (!x?.toc || !x.bytes || info.totalSamples === null) {
+    throw new Error('gapless streaming: estimateLanding needs a Xing TOC');
+  }
+  const dur = info.totalSamples / info.sampleRate;
+  const t = tocFractionAt(x.toc, x.bytes, byte - info.firstFrameOffset) * dur;
+  const frame = Math.max(0, Math.round(rawAt(info, t) / info.samplesPerFrame));
+  return { frame, keepFrom: (frame + SEEK_PREROLL_FRAMES) * info.samplesPerFrame };
+}
+
+/**
+ * Context time (s) at which output sample `outPos` of a run anchored at
+ * context frame `t0Frame` plays. Both integers: every chunk starts on a whole
+ * frame, so back-to-back chunks neither overlap nor leave a gap.
+ */
+export function chunkWhen(t0Frame: number, outPos: number, ctxRate: number): number {
+  return (t0Frame + outPos) / ctxRate;
+}
+
+export interface ChunkPolicy {
+  /** Size of the first chunk of a run (s): small, to start sooner. */
+  firstSec: number;
+  /** Size of later chunks (s). */
+  chunkSec: number;
+  /** Cut whatever is pending once less than this much (s) is scheduled ahead. */
+  urgentSec: number;
+}
+
+export const DEFAULT_CHUNK_POLICY: ChunkPolicy = { firstSec: 0.2, chunkSec: 1, urgentSec: 0.1 };
+
+/**
+ * How many pending output samples to cut into the next chunk now (0 = wait).
+ */
+export function nextChunkLength(
+  pending: number,
+  rate: number,
+  chunksSoFar: number,
+  scheduledAheadSec: number,
+  eof: boolean,
+  policy: ChunkPolicy = DEFAULT_CHUNK_POLICY
+): number {
+  if (pending <= 0) return 0;
+  const want = Math.round((chunksSoFar === 0 ? policy.firstSec : policy.chunkSec) * rate);
+  if (pending >= want) return want;
+  if (eof) return pending;
+  if (chunksSoFar > 0 && scheduledAheadSec < policy.urgentSec) return pending;
+  return 0;
+}
+
+/**
+ * Holds back the last `n` samples of a planar stream until it ends, then
+ * drops them: the end trim (LAME padding) applied at end of stream, so it is
+ * right even when the frame index is only an estimate (after a TOC seek).
+ */
+export class TailHoldback {
+  private readonly n: number;
+  private held: Float32Array[][] = [];
+  private heldLen = 0;
+
+  constructor(n: number) {
+    this.n = n;
+  }
+
+  /** Add samples; returns those now known not to be in the last `n`. */
+  push(planes: Float32Array[]): Float32Array[] {
+    const len = planes[0]?.length ?? 0;
+    if (this.n === 0) return planes;
+    if (len) {
+      this.held.push(planes);
+      this.heldLen += len;
+    }
+    let release = this.heldLen - this.n;
+    if (release <= 0) return planes.map(() => new Float32Array(0));
+    const ch = this.held[0].length;
+    const out = Array.from({ length: ch }, () => new Float32Array(release));
+    let at = 0;
+    while (release > 0) {
+      const piece = this.held[0];
+      const pl = piece[0].length;
+      const take = Math.min(pl, release);
+      for (let c = 0; c < ch; c++) out[c].set(piece[c].subarray(0, take), at);
+      at += take;
+      release -= take;
+      this.heldLen -= take;
+      if (take === pl) this.held.shift();
+      else this.held[0] = piece.map((p) => p.subarray(take));
+    }
+    return out;
+  }
+
+  /** Samples currently held. */
+  get length(): number {
+    return this.heldLen;
+  }
+}
