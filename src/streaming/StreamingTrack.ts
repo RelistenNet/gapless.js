@@ -203,6 +203,7 @@ export class StreamingTrack {
   private readonly aheadSec: number;
   private readonly rebufferSec: number;
   private readonly startSec: number;
+  private readonly holdSec: number;
   private readonly policy: ChunkPolicy;
   private readonly leadSec: number;
   private readonly debug: (msg: string) => void;
@@ -225,6 +226,8 @@ export class StreamingTrack {
     this.aheadSec = o.aheadSec ?? 20;
     this.rebufferSec = o.rebufferSec ?? 2.5;
     this.startSec = o.startSec ?? 1;
+    // What a paused run buffers before it can (re)start: enough for either.
+    this.holdSec = Math.max(this.startSec, this.rebufferSec);
     this.policy = o.chunkPolicy ?? DEFAULT_CHUNK_POLICY;
     this.leadSec = o.leadSec ?? 0.03;
     this.debug = o.onDebug ?? (() => {});
@@ -381,7 +384,7 @@ export class StreamingTrack {
     this.run = run;
     // A track that is only preloading downloads just its start for now.
     const spf = info.samplesPerFrame;
-    const need = Math.ceil(((this.rebufferSec + 3) * info.sampleRate) / spf);
+    const need = Math.ceil(((this.holdSec + 3) * info.sampleRate) / spf);
     this.source.allowUpTo(
       plan.mode === 'cache' ? plan.frame + need : this.source.index.count,
       this
@@ -557,6 +560,9 @@ export class StreamingTrack {
     for (;;) {
       if (run.cancelled) return;
       while (!run.cancelled && this.enoughAhead(run, dec)) {
+        // Paused with enough buffered: stop holding the shared cache back
+        // for a reader that plays (another clip of this file).
+        if (run.pausedAt !== null) this.source.idle(this);
         await new Promise<void>((resolve) => {
           run.wake = resolve;
           setTimeout(resolve, 1000);
@@ -690,7 +696,7 @@ export class StreamingTrack {
     const decodedSec = (run.outCut + run.pendingLen - (run.pausedAt ?? 0)) / this.rate;
     if (run.t0Frame === null || run.pausedAt !== null) {
       // Prepared, paused or stalled: buffer what a start needs, a little more.
-      return decodedSec >= this.rebufferSec + 1;
+      return decodedSec >= this.holdSec + 1;
     }
     const ahead = (run.t0Frame + run.outCut + run.pendingLen) / this.rate - this.ctx.currentTime;
     return ahead >= this.aheadSec;

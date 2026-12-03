@@ -241,6 +241,16 @@ export class TrackSource {
     this.wakeDownload();
   }
 
+  /**
+   * `reader` isn't reading for now (paused with what it needs buffered): it
+   * no longer holds eviction back. Frames it needs later that were evicted
+   * meanwhile it fetches from their exact offsets. It reads again with
+   * setReadFrame.
+   */
+  idle(reader: object): void {
+    if (this.reads.delete(reader)) this.wakeDownload();
+  }
+
   /** `reader` is done with this source. */
   release(reader: object): void {
     this.limits.delete(reader);

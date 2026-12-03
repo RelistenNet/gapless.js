@@ -36,6 +36,7 @@ vi.mock('../../src/streaming/decoders', () => {
 
 const { StreamingTrack } = await import('../../src/streaming/StreamingTrack');
 const { TrackSource } = await import('../../src/streaming/source');
+type TrackSourceT = InstanceType<typeof TrackSource>;
 
 function frame(fill: number): Uint8Array {
   const h = Uint8Array.from([0xff, 0xfb, 0x90, 0x00]);
@@ -132,16 +133,19 @@ async function playOut(c: Ctx, until: () => boolean): Promise<void> {
   }
 }
 
-function setup(_file: Uint8Array, o: { cacheBytes?: number } = {}) {
+function setup(
+  _file: Uint8Array,
+  o: { cacheBytes?: number; startSec?: number; rebufferSec?: number; source?: TrackSourceT } = {}
+) {
   const c = ctx();
   const events: string[] = [];
-  const src = new TrackSource({ url: 'x', retryDelays: [0], cacheBytes: o.cacheBytes });
+  const src = o.source ?? new TrackSource({ url: 'x', retryDelays: [0], cacheBytes: o.cacheBytes });
   const t = new StreamingTrack({
     source: src,
     ctx: c as unknown as AudioContext,
     destination: {} as AudioNode,
-    startSec: 1,
-    rebufferSec: 2,
+    startSec: o.startSec ?? 1,
+    rebufferSec: o.rebufferSec ?? 2,
     aheadSec: 4,
     callbacks: {
       onEnded: () => events.push('ended'),
@@ -241,6 +245,59 @@ describe('StreamingTrack', () => {
     expect(events).not.toContain('ended');
     t.play(null);
     await vi.waitFor(() => expect(events).toContain('ended'));
+  });
+
+  it('starts when startSec is longer than the rebuffer threshold', async () => {
+    // A paused run must keep decoding until it has what a start needs, not
+    // stop at the rebuffer threshold and wait for a start that never comes.
+    const file = mp3(1200); // ~31 s
+    serve(file);
+    const { c, t, events } = setup(file, { startSec: 5, rebufferSec: 2.5 });
+    await t.prepare(0, null);
+    t.play(null);
+    await vi.waitFor(() => expect(nodes(c).length).toBeGreaterThan(0), { timeout: 2000 });
+    expect(events).not.toContain('ended');
+  });
+
+  it("a prepared reader of a shared file doesn't pin the cache for the one that plays", async () => {
+    // Two clips of one file share its download. B is prepared at the start
+    // and sits buffered; A starts at frame 15000, far past what the cache
+    // holds. B's read position must not stop eviction (B can fetch its
+    // frames again from their exact offsets if it plays later).
+    const file = mp3(20000);
+    serve(file);
+    const source = new TrackSource({ url: 'x', retryDelays: [0], cacheBytes: 200 * 417 });
+    const b = setup(file, { source });
+    await b.t.prepare(0, null, { exact: true });
+    await vi.waitFor(() => expect(b.events).toContain('ready'));
+    const a = setup(file, { source });
+    await a.t.prepare((15000 * 1152) / 44100, null, { exact: true });
+    await vi.waitFor(() => expect(a.events).toContain('ready'), { timeout: 3000 });
+
+    // B still plays seamlessly from the start: what was evicted under it is
+    // fetched again from its exact offsets.
+    a.t.stop();
+    // B had buffered ~3 s (≈115 frames); what follows it was evicted.
+    expect(source.frame(150)).toBeNull();
+    const before = nodes(b.c).length;
+    b.t.play(null);
+    await playOut(b.c, () => nodes(b.c).length - before >= 15);
+    const samples: number[] = [];
+    for (const n of nodes(b.c).slice(before)) {
+      const ch = (
+        n.buffer as unknown as { getChannelData(i: number): Float32Array }
+      ).getChannelData(0);
+      for (const v of ch) samples.push(v);
+    }
+    expect(samples.length).toBeGreaterThan(10 * 44100);
+    // The fake decoder writes each frame's index into its samples: they must
+    // run 0, 1, 2, … with no frame skipped or repeated.
+    for (let i = 1; i < samples.length; i++) {
+      const step = samples[i] - samples[i - 1];
+      if (step !== 0 && step !== 1)
+        throw new Error(`jump from frame ${samples[i - 1]} to ${samples[i]} at sample ${i}`);
+    }
+    expect(b.events.some((e) => e.startsWith('error') || e === 'stall:true')).toBe(false);
   });
 
   it('reports a failed download as an error', async () => {
