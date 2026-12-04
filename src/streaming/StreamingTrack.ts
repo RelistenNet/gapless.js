@@ -51,6 +51,12 @@ export interface StreamingCallbacks {
   onReady(): void;
   /** Playback can't go on (download failed after retries, decoder died). */
   onError(e: Error): void;
+  /**
+   * The run is audible and past its start-up: it has startSec + SETTLED_MARGIN_SEC
+   * decoded ahead, or has played SETTLED_PLAYED_SEC. Once per run. Until then,
+   * other downloads (the next track) would compete with the start.
+   */
+  onSettled?(): void;
 }
 
 export interface StreamingTrackOptions {
@@ -105,6 +111,10 @@ const RANGE_SIZES = [64 * 1024, 256 * 1024];
  * minute.
  */
 const FULL_DOWNLOAD_BEFORE_SEC = 60;
+/** Decoded ahead beyond startSec (s) for a run to count as past its start-up. */
+const SETTLED_MARGIN_SEC = 2;
+/** ...or played this long (s), on a link too slow to build that much. */
+const SETTLED_PLAYED_SEC = 10;
 /** Frames handed to the decoder per batch, between yields. */
 const BATCH_FRAMES = 48;
 
@@ -182,6 +192,7 @@ class Run {
   wake: (() => void) | null = null;
   rawSeen = 0;
   readyNotified = false;
+  settledNotified = false;
 
   constructor(
     keepFrom: number,
@@ -531,6 +542,9 @@ export class StreamingTrack {
     for (const c of r.chunks) this.schedule(r, c, Math.max(0, p - c.outPos));
     this.cutChunks(r);
     r.wake?.();
+    // Chunk ends check it too, but a short run's first chunk may be its last.
+    const audibleIn = Math.max(0, (r.t0Frame + p) / this.rate - this.ctx.currentTime);
+    setTimeout(() => this.maybeSettled(r), audibleIn * 1000 + 20);
     // Nothing left to play (a start at the very end): no chunk will end to
     // say the track did, so say it now (after this call, not inside it).
     if (r.inputDone && r.outTotal !== null && p >= r.outTotal && !r.ended) {
@@ -779,6 +793,24 @@ export class StreamingTrack {
   }
 
   /** Seconds of audio decoded beyond the playhead (Infinity while not started). */
+  /** See StreamingCallbacks.onSettled. Checked as chunks end (which background tabs still get). */
+  private maybeSettled(run: Run): void {
+    if (run.settledNotified || run.cancelled || run.t0Frame === null || run.pausedAt !== null) {
+      return;
+    }
+    const played = this.ctx.currentTime - run.t0Frame / this.rate;
+    if (played < 0) return; // scheduled, not audible yet
+    // A run with all its audio decoded (a short clip, a seek near the end)
+    // can't get that far ahead or play that long, and needs nothing more.
+    const settled =
+      run.inputDone ||
+      this.secondsAhead(run) >= this.startSec + SETTLED_MARGIN_SEC ||
+      played >= SETTLED_PLAYED_SEC;
+    if (!settled) return;
+    run.settledNotified = true;
+    this.cb.onSettled?.();
+  }
+
   private secondsAhead(run: Run): number {
     if (run.t0Frame === null || run.pausedAt !== null) return Infinity;
     return (run.t0Frame + run.outCut + run.pendingLen) / this.rate - this.ctx.currentTime;
@@ -930,6 +962,7 @@ export class StreamingTrack {
     if (i >= 0) run.chunks.splice(i, 1);
     this.held(-chunk.bytes);
     run.wake?.();
+    this.maybeSettled(run);
     const end = chunk.outPos + chunk.buffer.length;
     if (run.inputDone && run.outTotal !== null && end >= run.outTotal) {
       run.ended = true;

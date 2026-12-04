@@ -160,6 +160,7 @@ function setup(
       onEndChanged: () => events.push('endChanged'),
       onReady: () => events.push('ready'),
       onError: (e) => events.push(`error:${e.message}`),
+      onSettled: () => events.push('settled'),
     },
   });
   return { c, t, src, events };
@@ -441,6 +442,49 @@ describe('StreamingTrack', () => {
     expect(t.currentFileTime).toBeCloseTo(5, 3);
     // A prepared run buffers what a start needs and a little more (≥ 3 s here).
     expect(t.decodedToFileTime! - t.currentFileTime!).toBeGreaterThanOrEqual(3);
+  });
+
+  it('reports settled once, only after the run is audible with time decoded ahead', async () => {
+    const file = mp3(1200); // ~31 s
+    serve(file);
+    const { c, t, events } = setup(file);
+    await t.prepare(0, null);
+    await vi.waitFor(() => expect(events).toContain('ready'));
+    expect(events).not.toContain('settled'); // buffered to start, not playing
+    t.play(null);
+    expect(events).not.toContain('settled'); // scheduled, not yet audible
+    await playOut(c, () => events.includes('settled'));
+    expect(events.filter((e) => e === 'settled')).toHaveLength(1);
+  });
+
+  it('reports settled for a short run that can never get 3 s ahead or play 10 s', async () => {
+    // A short clip (or a seek near the end): once it has all its audio
+    // decoded and is audible, nothing it does competes with the next
+    // track's preload; without settling, that preload would wait until the
+    // next track is already due (a gap).
+    const file = mp3(80); // ~2 s
+    serve(file);
+    const { c, t, events } = setup(file);
+    await t.prepare(0, null);
+    t.play(null);
+    await playOut(c, () => events.includes('settled') || events.includes('ended'));
+    const i = events.indexOf('settled');
+    expect(i).toBeGreaterThanOrEqual(0);
+    const e = events.indexOf('ended');
+    expect(e === -1 || i < e).toBe(true); // before it ends, not after
+  });
+
+  it('reports settled once audible even when its only chunk is its last (no chunk end yet)', async () => {
+    const file = mp3(30); // ~0.75 s: one chunk
+    serve(file);
+    const { t, events } = setup(file);
+    await t.prepare(0, null);
+    await vi.waitFor(() => expect(events).toContain('ready'));
+    t.play(null);
+    advanceTime(0.2); // past the start lead: audible
+    await new Promise((r) => setTimeout(r, 80));
+    expect(events).toContain('settled');
+    expect(events).not.toContain('ended');
   });
 
   it('reports a failed download as an error', async () => {

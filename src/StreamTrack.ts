@@ -59,6 +59,8 @@ export class StreamTrack extends Track {
   private _notifiedPreload = false;
   /** Bumped on every reposition: stale prepare() continuations are dropped. */
   private _gen = 0;
+  /** The current run is past its start-up (see StreamingCallbacks.onSettled). */
+  private _settled = false;
   /** The _gen of a prepare() still in progress, or null. */
   private _preparing: number | null = null;
 
@@ -111,6 +113,12 @@ export class StreamTrack extends Track {
         onEndChanged: () => this._q.onEndTimeChanged?.(this),
         onReady: () => this._markReady(),
         onError: (e) => this._fallBack(e),
+        onSettled: () => {
+          if (this._fallback || this._settled) return;
+          this._settled = true;
+          // The queue held the next track's preload back until now.
+          queueMicrotask(() => this._q.onPreloadReady(this));
+        },
       },
     });
     return this._engine;
@@ -126,6 +134,7 @@ export class StreamTrack extends Track {
     if (!engine) return Promise.resolve();
     const gen = ++this._gen;
     this._ready = false;
+    this._settled = false;
     this._loading = 'LOADING';
     // Until the new run is in place the old one's end time is wrong: report
     // none (the queue reschedules straight after a seek, before this
@@ -415,6 +424,10 @@ export class StreamTrack extends Track {
    * the current run has decoded ahead of the position. A seek past the
    * download streams from there by itself, leaving a hole before it.
    */
+  override get startupSettled(): boolean {
+    return this._fallback || this._settled;
+  }
+
   override get buffered(): TimeRange[] {
     if (this._fallback) return super.buffered;
     const src = this._source;
