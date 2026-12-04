@@ -236,7 +236,7 @@ describe('TrackSource', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (_url: string, init?: RequestInit) => {
-        const range = (init?.headers as Record<string, string>).Range;
+        const range = (init!.headers as Record<string, string>).Range;
         calls.push(range);
         const m = /bytes=(\d+)-(\d+)/.exec(range)!;
         const a = +m[1];

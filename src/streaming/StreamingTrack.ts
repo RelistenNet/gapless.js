@@ -542,6 +542,9 @@ export class StreamingTrack {
     for (const c of r.chunks) this.schedule(r, c, Math.max(0, p - c.outPos));
     this.cutChunks(r);
     r.wake?.();
+    // Chunk ends check it too, but a short run's first chunk may be its last.
+    const audibleIn = Math.max(0, (r.t0Frame + p) / this.rate - this.ctx.currentTime);
+    setTimeout(() => this.maybeSettled(r), audibleIn * 1000 + 20);
     // Nothing left to play (a start at the very end): no chunk will end to
     // say the track did, so say it now (after this call, not inside it).
     if (r.inputDone && r.outTotal !== null && p >= r.outTotal && !r.ended) {
@@ -797,8 +800,12 @@ export class StreamingTrack {
     }
     const played = this.ctx.currentTime - run.t0Frame / this.rate;
     if (played < 0) return; // scheduled, not audible yet
+    // A run with all its audio decoded (a short clip, a seek near the end)
+    // can't get that far ahead or play that long, and needs nothing more.
     const settled =
-      this.secondsAhead(run) >= this.startSec + SETTLED_MARGIN_SEC || played >= SETTLED_PLAYED_SEC;
+      run.inputDone ||
+      this.secondsAhead(run) >= this.startSec + SETTLED_MARGIN_SEC ||
+      played >= SETTLED_PLAYED_SEC;
     if (!settled) return;
     run.settledNotified = true;
     this.cb.onSettled?.();

@@ -457,6 +457,36 @@ describe('StreamingTrack', () => {
     expect(events.filter((e) => e === 'settled')).toHaveLength(1);
   });
 
+  it('reports settled for a short run that can never get 3 s ahead or play 10 s', async () => {
+    // A short clip (or a seek near the end): once it has all its audio
+    // decoded and is audible, nothing it does competes with the next
+    // track's preload; without settling, that preload would wait until the
+    // next track is already due (a gap).
+    const file = mp3(80); // ~2 s
+    serve(file);
+    const { c, t, events } = setup(file);
+    await t.prepare(0, null);
+    t.play(null);
+    await playOut(c, () => events.includes('settled') || events.includes('ended'));
+    const i = events.indexOf('settled');
+    expect(i).toBeGreaterThanOrEqual(0);
+    const e = events.indexOf('ended');
+    expect(e === -1 || i < e).toBe(true); // before it ends, not after
+  });
+
+  it('reports settled once audible even when its only chunk is its last (no chunk end yet)', async () => {
+    const file = mp3(30); // ~0.75 s: one chunk
+    serve(file);
+    const { t, events } = setup(file);
+    await t.prepare(0, null);
+    await vi.waitFor(() => expect(events).toContain('ready'));
+    t.play(null);
+    advanceTime(0.2); // past the start lead: audible
+    await new Promise((r) => setTimeout(r, 80));
+    expect(events).toContain('settled');
+    expect(events).not.toContain('ended');
+  });
+
   it('reports a failed download as an error', async () => {
     const file = mp3(800);
     vi.stubGlobal(
