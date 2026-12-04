@@ -140,6 +140,8 @@ export class Track {
   /** Seconds to crossfade into this track, or null to use the queue's default. */
   private _crossfadeIn: number | null;
   private _destroyed = false;
+  /** A release took the element's src; _attachSrc gives it back on next use. */
+  private _srcDetached = false;
   /** The element was set buffering from the clip start (see primeHtml5). */
   private _primed = false;
   /** When the HTML5 clip-end mute is set for (AudioContext time), or null (see cancelHtml5Mute). */
@@ -1001,6 +1003,7 @@ export class Track {
   // --------------------------------------------------------------------------
 
   private _playHtml5(seekTarget: number): void {
+    this._attachSrc();
     // A fresh start (play, resume) ends any crossfade this track was in,
     // and any mute left on the element (a clip end, a gapless end).
     this._resetFade();
@@ -1077,11 +1080,22 @@ export class Track {
     this.audio.preload = 'none';
     this.audio.removeAttribute('src');
     this.audio.load();
+    // Not given its src back here: Firefox starts a request when src is
+    // assigned after load(), even with preload="none" (a GET per track when
+    // a queue is replaced). _attachSrc gives it back when it is next used.
+    this._srcDetached = true;
+  }
+
+  /** Give the element its src back if a release took it (see _releaseHtml5Element). */
+  private _attachSrc(): void {
+    if (!this._srcDetached) return;
+    this._srcDetached = false;
     this.audio.src = this._trackUrl;
   }
 
   private _seekHtml5(clipTime: number): void {
     if (!isFinite(clipTime)) return;
+    this._attachSrc();
     this.cancelHtml5Mute(); // a clip-end mute armed for the old position
     const target = this.clipStart + clipTime;
     if (this.audio.preload !== 'auto') this.audio.preload = 'auto';

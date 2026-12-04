@@ -64,6 +64,10 @@ describe('blocked play()', () => {
     expect(a.audio.removeAttribute).toHaveBeenCalledWith('src');
     expect(a.audio.load).toHaveBeenCalled();
     expect(a.audio.preload).toBe('none');
+    // It gets its src back only when it is used again (assigning it now
+    // would start a request in Firefox, preload="none" or not).
+    expect(a.audio.src).toBe('');
+    q.play();
     expect(a.audio.src).toBe('a.mp3');
   });
 
