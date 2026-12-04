@@ -198,6 +198,17 @@ export interface TrackInfo {
   playbackRate: number;
   /** Current xstate machine state for this track (e.g. 'idle', 'html5', 'webaudio'). */
   machineState: string;
+  /**
+   * What can play without waiting for the network: [start, end] ranges in
+   * seconds, relative to the clip like currentTime, sorted and merged (the
+   * HTMLMediaElement.buffered model). For a scrubber's "buffered" bar.
+   * - STREAMING: the downloaded part still in the cache (evicted spans drop
+   *   out), plus what is decoded ahead of the position; a seek past the
+   *   download leaves a hole before it.
+   * - HYBRID / HTML5_ONLY on the element: the element's buffered ranges.
+   * - Once decoded into Web Audio: the whole clip.
+   */
+  buffered: Array<[start: number, end: number]>;
   /** STREAMING mode only: the streaming path's state for this track. */
   streaming?: StreamingTrackInfo;
 }

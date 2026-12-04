@@ -284,6 +284,15 @@ export class StreamingTrack {
     return start + played / this.rate;
   }
 
+  /** File time up to which the current run has decoded audio, or null without a run. */
+  get decodedToFileTime(): number | null {
+    const r = this.run;
+    const i = this.source.info;
+    if (!r || !i) return null;
+    const start = (r.keepFrom + r.timeShift - i.startTrim) / i.sampleRate;
+    return start + (r.outCut + r.pendingLen) / this.rate;
+  }
+
   /** Whether the reported position is exact (false after a TOC-estimated seek, until corrected). */
   get positionExact(): boolean {
     return this.run?.exact ?? true;

@@ -6,6 +6,8 @@ import { createActor, fromPromise, assign } from 'xstate';
 import { getAudioContext, resumeAudioContext } from './utils/audioContext';
 import { acquireBuffer, hasBuffer, releaseBuffer } from './utils/bufferCache';
 import { findAlignment } from './utils/alignment';
+import { fromTimeRanges, toClipRanges } from './utils/ranges';
+import type { TimeRange } from './utils/ranges';
 import { readAnalyserAt, startFrameClock } from './utils/frameClock';
 import { createTrackMachine } from './machines/track.machine';
 import { fetchDecodeMachine } from './machines/fetchDecode.machine';
@@ -980,7 +982,18 @@ export class Track {
       metadata: this.metadata,
       playbackRate: this.queueRef.playbackRate,
       machineState: this.machineState,
+      buffered: this.buffered,
     };
+  }
+
+  /** What can play without waiting for the network (see TrackInfo.buffered). */
+  get buffered(): TimeRange[] {
+    // Decoded: all of it is in memory.
+    if (this.audioBuffer) {
+      const dur = this.duration;
+      return Number.isFinite(dur) && dur > 0 ? [[0, dur]] : [];
+    }
+    return toClipRanges(fromTimeRanges(this.audio.buffered), this.clipStart, this.duration);
   }
 
   // --------------------------------------------------------------------------

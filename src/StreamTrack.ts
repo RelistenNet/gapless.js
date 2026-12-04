@@ -21,6 +21,8 @@ import type { DecoderChoice } from './streaming/StreamingTrack';
 import { acquireSource, releaseSource, StreamingUnsupportedError } from './streaming/source';
 import type { TrackSource } from './streaming/source';
 import type { PlaybackType, TrackInfo, WebAudioLoadingState } from './types';
+import { toClipRanges } from './utils/ranges';
+import type { TimeRange } from './utils/ranges';
 
 /** How many seconds before the end the queue is asked to schedule the next transition. */
 const LOOKAHEAD_SEC = 5;
@@ -405,6 +407,30 @@ export class StreamTrack extends Track {
     const t = Math.max(0, ft - this.clipStart);
     const dur = this.duration;
     return isNaN(dur) ? t : Math.min(t, dur);
+  }
+
+  /**
+   * What can play without waiting: the downloaded frames still in the cache
+   * (evicted ones drop out; the whole file once it is all here), plus what
+   * the current run has decoded ahead of the position. A seek past the
+   * download streams from there by itself, leaving a hole before it.
+   */
+  override get buffered(): TimeRange[] {
+    if (this._fallback) return super.buffered;
+    const src = this._source;
+    const info = src?.info;
+    if (!src || !info) return [];
+    const frameTime = (frame: number) =>
+      (frame * info.samplesPerFrame - info.startTrim) / info.sampleRate;
+    const ranges: TimeRange[] = [];
+    if (src.index.count > src.evictedBefore) {
+      const end = src.complete ? Infinity : frameTime(src.index.count);
+      ranges.push([frameTime(src.evictedBefore), end]);
+    }
+    const now = this._engine?.currentFileTime ?? null;
+    const decoded = this._engine?.decodedToFileTime ?? null;
+    if (now !== null && decoded !== null && decoded > now) ranges.push([now, decoded]);
+    return toClipRanges(ranges, this.clipStart, this.duration);
   }
 
   override get duration(): number {
