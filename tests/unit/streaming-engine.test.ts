@@ -432,6 +432,17 @@ describe('StreamingTrack', () => {
     await vi.waitFor(() => expect(src.index.count).toBeGreaterThan(held + 5000), { timeout: 3000 });
   });
 
+  it('reports how far the run has decoded ahead of its position', async () => {
+    const file = mp3(400);
+    serve(file);
+    const { t, events } = setup(file);
+    await t.prepare(5, null, { exact: true });
+    await vi.waitFor(() => expect(events).toContain('ready'));
+    expect(t.currentFileTime).toBeCloseTo(5, 3);
+    // A prepared run buffers what a start needs and a little more (≥ 3 s here).
+    expect(t.decodedToFileTime! - t.currentFileTime!).toBeGreaterThanOrEqual(3);
+  });
+
   it('reports a failed download as an error', async () => {
     const file = mp3(800);
     vi.stubGlobal(
