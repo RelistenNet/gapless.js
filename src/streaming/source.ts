@@ -24,7 +24,31 @@ export class StreamingUnsupportedError extends Error {
   }
 }
 
-const HEAD_RANGE = 64 * 1024;
+/**
+ * Whether to skip the rest of an ID3 tag with a new Range request rather than
+ * read through it. A new request costs about one time-to-first-byte (large
+ * on a CDN cache miss); reading on costs the rest of the tag at the bandwidth
+ * seen since the first chunk (large on a slow link). Undecided (false) until
+ * there is a bandwidth to go by.
+ */
+export function shouldSkipTag(
+  tagBytesLeft: number,
+  bytesSinceFirstChunk: number,
+  msSinceFirstChunk: number,
+  ttfbMs: number
+): boolean {
+  if (bytesSinceFirstChunk <= 0 || msSinceFirstChunk <= 0) return false;
+  const bytesPerMs = bytesSinceFirstChunk / msSinceFirstChunk;
+  return tagBytesLeft / bytesPerMs > ttfbMs;
+}
+
+/**
+ * The first read: big enough that a typical ID3 tag, the frame header and
+ * LAME info, and the first seconds of audio come in one response (one round
+ * trip to first audio, not two). A bigger tag (cover art) is still skipped
+ * with a Range request as soon as its size is known.
+ */
+const HEAD_RANGE = 256 * 1024;
 const DOWNLOAD_RANGE = 1024 * 1024;
 /** Default compressed-byte cache: ~23 min at 190 kbit/s. */
 export const DEFAULT_CACHE_BYTES = 32 * 1024 * 1024;
@@ -145,7 +169,7 @@ export class TrackSource {
       start,
       this.abort.signal,
       this.fetch,
-      [HEAD_RANGE, 256 * 1024, DOWNLOAD_RANGE],
+      [HEAD_RANGE, DOWNLOAD_RANGE],
       this.retryDelays
     );
   }
@@ -154,6 +178,12 @@ export class TrackSource {
     let start = 0;
     let head: Uint8Array = new Uint8Array(0);
     let stream = this.newStream(0);
+    // The first response's timing, to decide whether to read through an ID3
+    // tag or skip it with a new request (see shouldSkipTag).
+    const t0 = performance.now();
+    let firstAt: number | null = null;
+    let ttfb = 0;
+    let bytesAfterFirst = 0;
     for (;;) {
       let v: Uint8Array | null;
       try {
@@ -172,11 +202,22 @@ export class TrackSource {
         n.set(head);
         n.set(v, head.length);
         head = n;
+        const now = performance.now();
+        if (firstAt === null) {
+          firstAt = now;
+          ttfb = now - t0;
+        } else bytesAfterFirst += v.length;
       }
-      // A big ID3 tag (cover art): don't download it, skip to the audio.
+      // An ID3 tag: read through it, or skip to the audio with a new request,
+      // whichever gets there sooner (a tag bigger than this read, always skip).
       if (start === 0 && head.length >= 10) {
         const id3 = id3v2Size(head);
-        if (id3 > HEAD_RANGE) {
+        if (
+          id3 > HEAD_RANGE ||
+          (id3 > head.length &&
+            firstAt !== null &&
+            shouldSkipTag(id3 - head.length, bytesAfterFirst, performance.now() - firstAt, ttfb))
+        ) {
           stream.cancel();
           this.debug(`streaming: skipping ${id3} bytes of ID3v2`);
           start = id3;

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { RangeStream } from '../../src/streaming/RangeStream';
-import { TrackSource, StreamingUnsupportedError } from '../../src/streaming/source';
+import { TrackSource, StreamingUnsupportedError, shouldSkipTag } from '../../src/streaming/source';
 import { parseFrameHeader } from '../../src/streaming/mp3';
 import { planStart, expectedOutput, SEEK_PREROLL_FRAMES } from '../../src/streaming/timeline';
 import type { StreamInfo } from '../../src/streaming/mp3';
@@ -202,13 +202,80 @@ describe('TrackSource', () => {
     expect(new Set(starts).size).toBe(starts.length);
   });
 
-  it('skips a big ID3 tag with a Range request instead of downloading it', async () => {
-    const file = mp3(50, 200_000);
+  it('skips a big ID3 tag (cover art) with a Range request instead of downloading it', async () => {
+    const file = mp3(50, 600_000);
     const { calls } = serve(file);
     const src = new TrackSource({ url: 'x' });
     const info = await src.open();
-    expect(info.audioOffset).toBe(200_000 + 417);
-    expect(calls[1]).toMatch(/^bytes=200000-/);
+    expect(info.audioOffset).toBe(600_000 + 417);
+    expect(calls[1]).toMatch(/^bytes=600000-/);
+  });
+
+  it('reads a typical ID3 tag, the header and the first audio in one request', async () => {
+    // A 115 KB tag (as on archive.org files): one round trip to first audio,
+    // not a head read and then a skip.
+    const file = mp3(2000, 115_226);
+    const { calls } = serve(file);
+    const src = new TrackSource({ url: 'x' });
+    const info = await src.open();
+    expect(info.audioOffset).toBe(115_226 + 417);
+    expect(calls).toEqual(['bytes=0-262143']);
+  });
+
+  it('decides to skip a tag only when a new request is quicker than reading on', () => {
+    // 100 KB of tag left; a new request costs ~100 ms (time to first byte).
+    expect(shouldSkipTag(100_000, 16_384, 66, 100)).toBe(true); // 250 KB/s: 400 ms to read on
+    expect(shouldSkipTag(100_000, 262_144, 50, 100)).toBe(false); // 5 MB/s: 19 ms
+    expect(shouldSkipTag(100_000, 16_384, 66, 800)).toBe(false); // cache miss: a request costs more
+    expect(shouldSkipTag(100_000, 0, 0, 100)).toBe(false); // no bandwidth yet: undecided
+  });
+
+  /** Serve with a delay before the body and paced 16 KB chunks. */
+  function servePaced(file: Uint8Array, ttfbMs: number, chunkMs: number) {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const range = (init?.headers as Record<string, string>).Range;
+        calls.push(range);
+        const m = /bytes=(\d+)-(\d+)/.exec(range)!;
+        const a = +m[1];
+        const b = Math.min(+m[2], file.length - 1);
+        await new Promise((r) => setTimeout(r, ttfbMs));
+        const body = file.slice(a, b + 1);
+        let o = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          async pull(ctl) {
+            if (o >= body.length) return ctl.close();
+            if (o > 0) await new Promise((r) => setTimeout(r, chunkMs));
+            ctl.enqueue(body.slice(o, o + 16_384));
+            o += 16_384;
+          },
+        });
+        return new Response(stream, {
+          status: 206,
+          headers: { 'Content-Range': `bytes ${a}-${b}/${file.length}` },
+        });
+      })
+    );
+    return calls;
+  }
+
+  it('skips a 115 KB tag on a slow link with a quick first byte', async () => {
+    const calls = servePaced(mp3(2000, 115_226), 5, 30); // ~550 KB/s, 5 ms to first byte
+    const src = new TrackSource({ url: 'x' });
+    const info = await src.open();
+    expect(info.audioOffset).toBe(115_226 + 417);
+    expect(calls[0]).toBe('bytes=0-262143');
+    expect(calls[1]).toMatch(/^bytes=115226-/);
+  });
+
+  it('reads through a 115 KB tag when a new request would cost more (slow first byte)', async () => {
+    const calls = servePaced(mp3(2000, 115_226), 150, 1); // fast link, 150 ms to first byte
+    const src = new TrackSource({ url: 'x' });
+    const info = await src.open();
+    expect(info.audioOffset).toBe(115_226 + 417);
+    expect(calls).toEqual(['bytes=0-262143']);
   });
 
   it('downloads only what a preloading track needs until allowed further', async () => {

@@ -1162,14 +1162,14 @@ export class Queue implements TrackQueueRef {
     // owned by the queue machine. Pushing the check into every caller
     // would just duplicate the same read.
     //
-    // STREAMING: the current track is LOADING until it has buffered its start
-    // (it reports TRACK_LOADED then, which re-runs this). Until that point
-    // the next track's first requests would compete with the start the
-    // listener is waiting for.
+    // STREAMING: held until the current track is audible with a few seconds
+    // decoded ahead (startupSettled; it calls onPreloadReady then, which
+    // re-runs this). Before that, the next track's first requests would
+    // compete with the start the listener is waiting for.
     if (
       cur.isPlaying &&
-      cur.webAudioLoadingState === 'LOADING' &&
-      (cur.playbackType === 'HTML5' || this.playbackMethod === 'STREAMING')
+      ((cur.playbackType === 'HTML5' && cur.webAudioLoadingState === 'LOADING') ||
+        (this.playbackMethod === 'STREAMING' && !cur.startupSettled))
     ) {
       this.onDebug(`_preloadAhead(${cur.key}): deferring all — current track buffer still loading`);
       return;

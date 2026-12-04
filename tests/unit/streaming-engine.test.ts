@@ -160,6 +160,7 @@ function setup(
       onEndChanged: () => events.push('endChanged'),
       onReady: () => events.push('ready'),
       onError: (e) => events.push(`error:${e.message}`),
+      onSettled: () => events.push('settled'),
     },
   });
   return { c, t, src, events };
@@ -441,6 +442,19 @@ describe('StreamingTrack', () => {
     expect(t.currentFileTime).toBeCloseTo(5, 3);
     // A prepared run buffers what a start needs and a little more (≥ 3 s here).
     expect(t.decodedToFileTime! - t.currentFileTime!).toBeGreaterThanOrEqual(3);
+  });
+
+  it('reports settled once, only after the run is audible with time decoded ahead', async () => {
+    const file = mp3(1200); // ~31 s
+    serve(file);
+    const { c, t, events } = setup(file);
+    await t.prepare(0, null);
+    await vi.waitFor(() => expect(events).toContain('ready'));
+    expect(events).not.toContain('settled'); // buffered to start, not playing
+    t.play(null);
+    expect(events).not.toContain('settled'); // scheduled, not yet audible
+    await playOut(c, () => events.includes('settled'));
+    expect(events.filter((e) => e === 'settled')).toHaveLength(1);
   });
 
   it('reports a failed download as an error', async () => {

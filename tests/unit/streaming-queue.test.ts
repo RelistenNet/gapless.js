@@ -200,20 +200,38 @@ describe("playbackMethod 'STREAMING'", () => {
     preload.mockRestore();
   });
 
-  it("holds the next track's preload until the current one has buffered its start", () => {
+  it("holds the next track's preload until the current one is audible and past its start-up", async () => {
     // Its first requests would otherwise compete with the start the listener
     // is waiting for (HYBRID has the same gate while its buffer decodes).
+    // Buffered enough to start (LOADED) isn't enough: it must be playing,
+    // with a few seconds decoded ahead.
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], playbackMethod: 'STREAMING' });
     const [a, b] = tracksOf(q);
     const preload = vi.spyOn(b, 'preload').mockImplementation(() => {});
-    const aa = a as unknown as { _playing: boolean; _loading: string };
+    const aa = a as unknown as { _playing: boolean; _loading: string; _settled: boolean };
     aa._playing = true;
-    aa._loading = 'LOADING';
+    aa._loading = 'LOADED';
+    aa._settled = false;
     (q as unknown as { _preloadAhead(t: unknown): void })._preloadAhead(a);
     expect(preload).not.toHaveBeenCalled();
-    aa._loading = 'LOADED'; // its start is buffered: TRACK_LOADED re-runs this
-    (q as unknown as { _preloadAhead(t: unknown): void })._preloadAhead(a);
+    // It is past its start-up: the queue is told, and preloads the next.
+    aa._settled = true;
+    q.onPreloadReady(a);
     expect(preload).toHaveBeenCalled();
+  });
+
+  it("turns the engine's settled signal into startupSettled and a preload notice", async () => {
+    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], playbackMethod: 'STREAMING' });
+    const a = tracksOf(q)[0];
+    const ready = vi.spyOn(q, 'onPreloadReady');
+    const engine = (
+      a as unknown as { _ensureEngine(): { cb: { onSettled?(): void } } }
+    )._ensureEngine();
+    expect(a.startupSettled).toBe(false);
+    engine.cb.onSettled?.();
+    expect(a.startupSettled).toBe(true);
+    await Promise.resolve();
+    expect(ready).toHaveBeenCalledWith(a);
   });
 
   it('reports streaming state in TrackInfo', () => {

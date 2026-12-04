@@ -988,6 +988,14 @@ export class Track {
     };
   }
 
+  /**
+   * Past its start-up, so other downloads (the next track's) won't slow it
+   * (see Queue._preloadAhead). Only a streaming track waits for anything.
+   */
+  get startupSettled(): boolean {
+    return true;
+  }
+
   /** What can play without waiting for the network (see TrackInfo.buffered). */
   get buffered(): TimeRange[] {
     // Decoded: all of it is in memory.
