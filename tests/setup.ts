@@ -16,14 +16,25 @@ import { _resetBufferCache } from '../src/utils/bufferCache';
 // ---------------------------------------------------------------------------
 let _contextTime = 0;
 
-/** Advance the mock AudioContext clock by `seconds`. */
+/**
+ * Constant sources with a stop time (atContextTime's cues): they end when the
+ * clock passes it, as on a real context. Buffer sources end only when a test
+ * says so (simulateEnded).
+ */
+let _cues: MockConstantSourceNode[] = [];
+
+/** Advance the mock AudioContext clock by `seconds`, ending the cues it passes. */
 export function advanceTime(seconds: number): void {
   _contextTime += seconds;
+  const due = _cues.filter((c) => c.stopAt! <= _contextTime);
+  _cues = _cues.filter((c) => c.stopAt! > _contextTime);
+  for (const c of due) c.onended?.();
 }
 
 /** Reset the mock clock to zero. */
 export function resetTime(): void {
   _contextTime = 0;
+  _cues = [];
 }
 
 // ---------------------------------------------------------------------------
@@ -53,6 +64,25 @@ export class MockAudioBufferSourceNode {
   simulateEnded(): void {
     this.onended?.();
   }
+}
+
+// ---------------------------------------------------------------------------
+// Mock ConstantSourceNode: ends when the clock passes its stop time
+// ---------------------------------------------------------------------------
+export class MockConstantSourceNode {
+  offset = { value: 1 };
+  onended: (() => void) | null = null;
+  stopAt: number | null = null;
+  connect: Mock = vi.fn();
+  disconnect: Mock = vi.fn();
+  start: Mock = vi.fn();
+  stop = vi.fn((when = _contextTime) => {
+    if (this.stopAt !== null) throw new Error('InvalidStateError: already stopped');
+    this.stopAt = when;
+    // Already due: ends right after, as a real one would (not inside stop()).
+    if (when <= _contextTime) queueMicrotask(() => this.onended?.());
+    else _cues.push(this);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -139,7 +169,9 @@ export class MockAudioContext {
   baseLatency = 0;
   sampleRate = 44100;
 
+  destination = {};
   createBufferSource = vi.fn(() => new MockAudioBufferSourceNode());
+  createConstantSource = vi.fn(() => new MockConstantSourceNode());
   createGain = vi.fn(() => new MockGainNode());
   createMediaElementSource = vi.fn((el: unknown) => new MockMediaElementAudioSourceNode(el));
   createAnalyser = vi.fn(() => new MockAnalyserNode());

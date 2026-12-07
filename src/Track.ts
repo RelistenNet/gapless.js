@@ -9,6 +9,8 @@ import { findAlignment } from './utils/alignment';
 import { fromTimeRanges, toClipRanges } from './utils/ranges';
 import type { TimeRange } from './utils/ranges';
 import { readAnalyserAt, startFrameClock } from './utils/frameClock';
+import { atContextTime } from './utils/contextTime';
+import type { CancelContextTime } from './utils/contextTime';
 import { createTrackMachine } from './machines/track.machine';
 import { fetchDecodeMachine } from './machines/fetchDecode.machine';
 import type { TrackContext } from './machines/track.machine';
@@ -217,11 +219,11 @@ export class Track {
   private _fadeGainNode: GainNode | null = null;
   /** Fade-in length (s) for the scheduled start, 0 for a gapless one. */
   private _scheduledFadeIn = 0;
-  /** A crossfade start over HTML5 (see scheduleHtml5Start); timer null once fired. */
+  /** A crossfade start over HTML5 (see scheduleHtml5Start); cancel null once it started. */
   private _html5Start: {
     when: number;
     fadeIn: number;
-    timer: ReturnType<typeof setTimeout> | null;
+    cancel: CancelContextTime | null;
   } | null = null;
   private sourceNode: AudioBufferSourceNode | null = null;
   audioBuffer: AudioBuffer | null = null;
@@ -639,7 +641,7 @@ export class Track {
   }
 
   destroy(): void {
-    if (this._html5Start?.timer) clearTimeout(this._html5Start.timer);
+    this._html5Start?.cancel?.();
     this._html5Start = null;
     this.deactivate();
     this._releaseHtml5Element(); // stop any download the element still has going
@@ -715,7 +717,7 @@ export class Track {
   /**
    * For a crossfade into a track that isn't decoded yet: start streaming it
    * over HTML5 at `when` (AudioContext time), fading in over `fadeIn`. A fade
-   * needn't be sample-accurate, so a timer starting the element is enough;
+   * needn't be sample-accurate, so starting the element at `when` is enough;
    * the fade node holds it silent until `when`. The element is primed now so
    * it can start promptly. If the decode finishes mid-fade, the track crosses
    * over to Web Audio with the fade intact.
@@ -727,21 +729,16 @@ export class Track {
     this._cancelHtml5Start();
     this._rampFade(FADE_IN_CURVE, when, fadeIn);
     this.primeHtml5(); // buffer from the clip start ahead of time (once)
-    const delayMs = Math.max(0, (when - this.ctx.currentTime) * 1000);
-    this._html5Start = {
-      when,
-      fadeIn,
-      timer: setTimeout(() => {
-        if (!this._html5Start) return;
-        this._html5Start.timer = null;
-        this.queueRef.onDebug(
-          `html5 crossfade start track=${this.key} fadeIn=${fadeIn.toFixed(2)}s`
-        );
-        this.play();
-        // play() resets the fade for a fresh start; this one is part of a fade.
-        this._rampFade(FADE_IN_CURVE, when, fadeIn);
-      }, delayMs),
-    };
+    const start = { when, fadeIn, cancel: null as CancelContextTime | null };
+    this._html5Start = start;
+    start.cancel = atContextTime(this.ctx, when, () => {
+      if (this._html5Start !== start) return;
+      start.cancel = null;
+      this.queueRef.onDebug(`html5 crossfade start track=${this.key} fadeIn=${fadeIn.toFixed(2)}s`);
+      this.play();
+      // play() resets the fade for a fresh start; this one is part of a fade.
+      this._rampFade(FADE_IN_CURVE, when, fadeIn);
+    });
     return true;
   }
 
@@ -770,8 +767,8 @@ export class Track {
     const pending = this._html5Start;
     if (!pending) return;
     this._html5Start = null;
-    if (pending.timer !== null) {
-      clearTimeout(pending.timer);
+    if (pending.cancel !== null) {
+      pending.cancel();
       this._resetFade();
       return;
     }
@@ -782,15 +779,15 @@ export class Track {
 
   /**
    * The queue reached this track (its predecessor ended). A pending HTML5
-   * start turns into the track simply playing on; one whose timer hasn't
-   * fired yet (the predecessor ended early) starts now.
+   * start turns into the track simply playing on; one that hasn't started
+   * yet (the predecessor ended early) starts now.
    */
   takeOverScheduledStart(): void {
     const pending = this._html5Start;
     if (!pending) return;
     this._html5Start = null;
-    if (pending.timer !== null) {
-      clearTimeout(pending.timer);
+    if (pending.cancel !== null) {
+      pending.cancel();
       this._resetFade();
       this.play();
     }
@@ -1210,26 +1207,20 @@ export class Track {
       this._html5GainNode.gain.linearRampToValueAtTime(0, muteBy);
       const ctxRef = this.ctx;
       const html5GainRef = this._html5GainNode;
-      const delayMs = (when - this.ctx.currentTime + CROSSOVER_FADE_SEC) * 1000 + 5;
-      setTimeout(() => {
+      // Once the fade has run out (a little after, to be safe).
+      atContextTime(ctxRef, when + CROSSOVER_FADE_SEC + 0.005, () => {
         this.audio.pause();
-        if (ctxRef && html5GainRef) {
-          html5GainRef.gain.cancelScheduledValues(ctxRef.currentTime);
-          html5GainRef.gain.setValueAtTime(1, ctxRef.currentTime);
-        }
-      }, delayMs);
+        html5GainRef.gain.cancelScheduledValues(ctxRef.currentTime);
+        html5GainRef.gain.setValueAtTime(1, ctxRef.currentTime);
+      });
     } else if (!this._html5GainNode) {
       if (when !== null && this.ctx) {
         const stopAt = clipEndCtx === null ? when : Math.min(when, clipEndCtx);
-        const delayMs = (stopAt - this.ctx.currentTime) * 1000;
-        setTimeout(
-          () => {
-            this.audio.volume = 0;
-            this.audio.pause();
-            this.audio.volume = 1;
-          },
-          Math.max(0, delayMs)
-        );
+        atContextTime(this.ctx, stopAt, () => {
+          this.audio.volume = 0;
+          this.audio.pause();
+          this.audio.volume = 1;
+        });
       } else {
         this.audio.volume = 0;
         this.audio.pause();

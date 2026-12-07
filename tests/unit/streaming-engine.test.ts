@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { advanceTime, MockAudioBufferSourceNode } from '../setup';
+import { advanceTime, MockAudioBufferSourceNode, MockConstantSourceNode } from '../setup';
 import { parseFrameHeader } from '../../src/streaming/mp3';
 import type { FrameDecoder, DecodedPcm, IndexedFrame } from '../../src/streaming/decoders';
 
@@ -119,6 +119,13 @@ function ctx(): Ctx {
 
 function nodes(c: Ctx): MockAudioBufferSourceNode[] {
   return c.createBufferSource.mock.results.map((r) => r.value as MockAudioBufferSourceNode);
+}
+
+/** atContextTime's cues, newest last. */
+function cues(c: Ctx): MockConstantSourceNode[] {
+  return (
+    c as unknown as { createConstantSource: ReturnType<typeof vi.fn> }
+  ).createConstantSource.mock.results.map((r) => r.value as MockConstantSourceNode);
 }
 
 /** Play scheduled chunks out, one by one, letting the pipeline refill in between, until `until()`. */
@@ -450,20 +457,17 @@ describe('StreamingTrack', () => {
     await t.prepare(0, null, { exact: true });
     const rate = 44100;
     const startIn = 300;
-    const before = nodes(c).length;
-    t.play(
-      Math.round((c as unknown as { currentTime: number }).currentTime * rate) + startIn * rate
-    );
+    const now = (c as unknown as { currentTime: number }).currentTime;
+    t.play(Math.round(now * rate) + startIn * rate);
     await new Promise((r) => setTimeout(r, 300));
     const held = src.index.count;
     expect(held).toBeLessThan(3000);
-    // The cue: one silent node, started where the limit is to lift.
-    const cue = nodes(c)[before];
-    expect(cue.start).toHaveBeenCalledWith(
-      (c as unknown as { currentTime: number }).currentTime + startIn - 60
-    );
-    advanceTime(startIn - 60);
-    cue.simulateEnded();
+    // The cue ends where the limit is to lift, on the context's clock.
+    expect(cues(c).at(-1)!.stopAt).toBeCloseTo(now + startIn - 60, 6);
+    advanceTime(startIn - 61);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(src.index.count).toBeLessThan(held + 100); // not yet
+    advanceTime(1);
     await vi.waitFor(() => expect(src.index.count).toBeGreaterThan(held + 5000), { timeout: 3000 });
   });
 
@@ -475,14 +479,13 @@ describe('StreamingTrack', () => {
     await t.prepare(0, null, { exact: true });
     const rate = 44100;
     const startIn = 300;
-    const before = nodes(c).length;
     t.play(
       Math.round((c as unknown as { currentTime: number }).currentTime * rate) + startIn * rate
     );
     await new Promise((r) => setTimeout(r, 300));
     const held = src.index.count;
     // The cue never ends (whatever the reason): the run plays its preload out.
-    nodes(c)[before].onended = null;
+    cues(c).at(-1)!.onended = null;
     advanceTime(startIn);
     await playOut(c, () => events.includes('stall:true'));
     expect(events).toContain('stall:true');

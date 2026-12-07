@@ -15,9 +15,9 @@ describe('crossover end-to-end flow', () => {
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], onDebug: (m: string) => debug.push(m) });
     q.play();
     for (let i = 0; i < 15; i++) await new Promise((r) => setTimeout(r, 0));
-    // The HTML5 element is paused after the crossfade completes.
-    // The delay includes the scheduling lead (~50 ms) plus the fade (~30 ms).
-    await new Promise((r) => setTimeout(r, 150));
+    // The HTML5 element is paused once the crossfade completes, on the
+    // AudioContext clock: the scheduling lead (~50 ms) plus the fade (~30 ms).
+    advanceTime(0.15);
 
     const tracks = (q as any)._tracks;
     expect(tracks[0].playbackType).toBe('WEBAUDIO');
@@ -111,7 +111,7 @@ describe('crossover end-to-end flow', () => {
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
     q.play();
     for (let i = 0; i < 15; i++) await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 150));
+    advanceTime(0.15);
 
     const tracks = (q as any)._tracks;
     expect(tracks[0].playbackType).toBe('WEBAUDIO');
@@ -236,7 +236,7 @@ describe('crossover end-to-end flow', () => {
 
     q.play();
     for (let i = 0; i < 15; i++) await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 150));
+    advanceTime(0.15);
 
     expect(tracks[0].playbackType).toBe('WEBAUDIO');
 

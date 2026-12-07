@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { Queue } from '../../src/Queue';
-import { mockFetchSuccess, MockAudioElement } from '../setup';
+import { mockFetchSuccess, MockAudioElement, advanceTime } from '../setup';
 
 describe('media key support via silent anchor element', () => {
   it('creates a silent looping audio element when playback starts', async () => {
@@ -48,7 +48,7 @@ describe('media key support via silent anchor element', () => {
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
     q.play();
     for (let i = 0; i < 15; i++) await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 150));
+    advanceTime(0.15); // past the crossover fade, when the element pauses
 
     const tracks = (q as any)._tracks;
     expect(tracks[0].machineState).toBe('webaudio');
