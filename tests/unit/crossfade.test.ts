@@ -340,7 +340,6 @@ function fetchHanging(...hang: string[]) {
 }
 
 const el = (t: Track) => t.audio as unknown as MockAudioElement;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Put a track playing over HTML5 `left` seconds before the end of a 180 s file. */
 function nearEndOnHtml5(t: Track, left: number) {
@@ -374,7 +373,7 @@ describe('crossfades over HTML5', () => {
     expect([at, dur]).toEqual([expect.closeTo(end - 4, 5), expect.closeTo(4, 5)]);
   });
 
-  it('decoded → streaming: the incoming track starts over HTML5 on a timer, fading in', async () => {
+  it('decoded → streaming: the incoming track starts over HTML5 at the fade, fading in', async () => {
     fetchHanging('b.mp3');
     const { q, a, b } = await playingUndecodedNext();
     // 4.05 s left: the fade starts 50 ms from now.
@@ -388,7 +387,8 @@ describe('crossfades over HTML5', () => {
     expect(dur).toBeCloseTo(4, 1);
 
     const curves = fadeGain(b).setValueCurveAtTime.mock.calls.length;
-    await sleep(80);
+    advanceTime(at - (a as any).ctx.currentTime); // to the fade-in's start
+    await flush();
     expect(b.machineState).toBe('html5');
     expect(b.isPlaying).toBe(true);
     expect(el(b).play).toHaveBeenCalledTimes(1);
@@ -405,7 +405,8 @@ describe('crossfades over HTML5', () => {
     advanceTime(a.playbackEndContextTime! - 4.05 - (a as any).ctx.currentTime);
     q.onTrackBufferReady(a);
     await flush(2);
-    await sleep(80);
+    advanceTime(0.08); // the fade-in's start
+    await flush();
     advanceTime(4.05);
     sourcesOf(a).at(-1)!.simulateEnded();
     await flush(2);
@@ -415,7 +416,7 @@ describe('crossfades over HTML5', () => {
     expect(b.hasScheduledStart).toBe(false);
   });
 
-  it('if the outgoing track ends before the timer, the incoming one starts at once', async () => {
+  it('if the outgoing track ends before the fade, the incoming one starts at once', async () => {
     fetchHanging('b.mp3');
     const { q, a, b } = await playingUndecodedNext();
     advanceTime(a.playbackEndContextTime! - 8 - (a as any).ctx.currentTime); // fade due in 4 s
@@ -436,7 +437,8 @@ describe('crossfades over HTML5', () => {
     advanceTime(a.playbackEndContextTime! - 4.05 - (a as any).ctx.currentTime);
     q.onTrackBufferReady(a);
     await flush(2);
-    await sleep(80);
+    advanceTime(0.08); // the fade-in's start
+    await flush();
     expect(b.isPlaying).toBe(true);
     q.pause();
     expect(b.isPlaying).toBe(false);
@@ -459,7 +461,8 @@ describe('crossfades over HTML5', () => {
     advanceTime(a.playbackEndContextTime! - 4.05 - (a as any).ctx.currentTime);
     q.onTrackBufferReady(a);
     await flush(2);
-    await sleep(80);
+    advanceTime(0.08); // the fade-in's start
+    await flush();
     expect(b.machineState).toBe('html5');
     const resets = fadeGain(b).setValueAtTime.mock.calls.length;
     const playCalls = el(b).play.mock.calls.length;

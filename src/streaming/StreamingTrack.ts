@@ -37,6 +37,8 @@ import {
 import type { ChunkPolicy } from './timeline';
 import { MP3_DECODER_DELAY } from './mp3';
 import type { TrackSource } from './source';
+import { atContextTime } from '../utils/contextTime';
+import type { CancelContextTime } from '../utils/contextTime';
 
 export type DecoderChoice = DecoderKind | 'auto';
 
@@ -140,8 +142,8 @@ class Run {
    * further ahead holds only its preload until then); null once it may.
    */
   fullDownloadAt: number | null = null;
-  /** A silent node on the AudioContext that ends at fullDownloadAt (see play()). */
-  fullDownloadCue: AudioBufferSourceNode | null = null;
+  /** Cancels the callback at fullDownloadAt (see play()). */
+  fullDownloadCue: CancelContextTime | null = null;
   /** Context frame where output sample 0 plays; null until it is first started. */
   t0Frame: number | null = null;
   /** First raw sample played. */
@@ -448,23 +450,14 @@ export class StreamingTrack {
     this.clearDownloadCue(r);
     if (startsIn > FULL_DOWNLOAD_BEFORE_SEC) {
       r.fullDownloadAt = this.ctx.currentTime + startsIn - FULL_DOWNLOAD_BEFORE_SEC;
-      // The AudioContext says when that time comes: a silent sample played
-      // then, whose end lifts the limit. Not a timer: the wall clock drifts
-      // from the context's, and a timer that fires a few ms early by the
-      // context's clock would leave the limit in place. The pump checks too,
-      // but it can be parked waiting on the source, which, limited, never
-      // wakes it.
-      const cue = this.ctx.createBufferSource();
-      cue.buffer = this.ctx.createBuffer(1, 1, this.rate);
-      cue.connect(this.out);
-      cue.onended = () => {
-        if (r.fullDownloadCue !== cue) return;
+      // On the context's clock, not a timer (see atContextTime): a timer
+      // that fired a few ms early by it would leave the limit in place. The
+      // pump checks too, but it can be parked waiting on the source, which,
+      // limited, never wakes it.
+      r.fullDownloadCue = atContextTime(this.ctx, r.fullDownloadAt, () => {
         r.fullDownloadCue = null;
-        cue.disconnect();
         this.liftDownloadLimit(r);
-      };
-      r.fullDownloadCue = cue;
-      cue.start(r.fullDownloadAt);
+      });
     } else {
       r.fullDownloadAt = null;
       this.source.allowUpTo(Infinity, this);
@@ -490,16 +483,8 @@ export class StreamingTrack {
   }
 
   private clearDownloadCue(r: Run): void {
-    const cue = r.fullDownloadCue;
-    if (!cue) return;
+    r.fullDownloadCue?.();
     r.fullDownloadCue = null;
-    cue.onended = null;
-    try {
-      cue.stop();
-    } catch {
-      /* not started */
-    }
-    cue.disconnect();
   }
 
   /** Play from the start of a prepared run when it is ready, or now if it already is. */
