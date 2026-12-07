@@ -140,7 +140,8 @@ class Run {
    * further ahead holds only its preload until then); null once it may.
    */
   fullDownloadAt: number | null = null;
-  fullDownloadTimer: ReturnType<typeof setTimeout> | null = null;
+  /** A silent node on the AudioContext that ends at fullDownloadAt (see play()). */
+  fullDownloadCue: AudioBufferSourceNode | null = null;
   /** Context frame where output sample 0 plays; null until it is first started. */
   t0Frame: number | null = null;
   /** First raw sample played. */
@@ -442,19 +443,28 @@ export class StreamingTrack {
     // A start scheduled minutes ahead (the queue schedules the next track as
     // soon as the current one's end is known) keeps to its preload until
     // shortly before it: downloading it all now would take half the link
-    // from the track that is playing. The pump lifts the limit in time.
+    // from the track that is playing.
     const startsIn = atFrame === null ? 0 : atFrame / this.rate - this.ctx.currentTime;
-    if (r.fullDownloadTimer !== null) clearTimeout(r.fullDownloadTimer);
-    r.fullDownloadTimer = null;
+    this.clearDownloadCue(r);
     if (startsIn > FULL_DOWNLOAD_BEFORE_SEC) {
-      const wait = startsIn - FULL_DOWNLOAD_BEFORE_SEC;
-      r.fullDownloadAt = this.ctx.currentTime + wait;
-      // Its own timer, so the limit lifts even while the pump waits on the
-      // source (which, limited, would never wake it).
-      r.fullDownloadTimer = setTimeout(() => {
-        r.fullDownloadTimer = null;
-        this.liftDownloadLimitIfDue(r);
-      }, wait * 1000);
+      r.fullDownloadAt = this.ctx.currentTime + startsIn - FULL_DOWNLOAD_BEFORE_SEC;
+      // The AudioContext says when that time comes: a silent sample played
+      // then, whose end lifts the limit. Not a timer: the wall clock drifts
+      // from the context's, and a timer that fires a few ms early by the
+      // context's clock would leave the limit in place. The pump checks too,
+      // but it can be parked waiting on the source, which, limited, never
+      // wakes it.
+      const cue = this.ctx.createBufferSource();
+      cue.buffer = this.ctx.createBuffer(1, 1, this.rate);
+      cue.connect(this.out);
+      cue.onended = () => {
+        if (r.fullDownloadCue !== cue) return;
+        r.fullDownloadCue = null;
+        cue.disconnect();
+        this.liftDownloadLimit(r);
+      };
+      r.fullDownloadCue = cue;
+      cue.start(r.fullDownloadAt);
     } else {
       r.fullDownloadAt = null;
       this.source.allowUpTo(Infinity, this);
@@ -466,12 +476,30 @@ export class StreamingTrack {
 
   /** A scheduled start is near (see play()): let the whole file download now. */
   private liftDownloadLimitIfDue(r: Run): void {
-    if (r.cancelled || r.fullDownloadAt === null || this.ctx.currentTime < r.fullDownloadAt) {
-      return;
-    }
+    if (r.fullDownloadAt === null || this.ctx.currentTime < r.fullDownloadAt) return;
+    this.liftDownloadLimit(r);
+  }
+
+  /** Let the whole file download now (a no-op once it may). */
+  private liftDownloadLimit(r: Run): void {
+    if (r.cancelled || r.fullDownloadAt === null) return;
+    this.clearDownloadCue(r);
     r.fullDownloadAt = null;
     this.debug(`streaming: start is near: downloading the rest`);
     this.source.allowUpTo(Infinity, this);
+  }
+
+  private clearDownloadCue(r: Run): void {
+    const cue = r.fullDownloadCue;
+    if (!cue) return;
+    r.fullDownloadCue = null;
+    cue.onended = null;
+    try {
+      cue.stop();
+    } catch {
+      /* not started */
+    }
+    cue.disconnect();
   }
 
   /** Play from the start of a prepared run when it is ready, or now if it already is. */
@@ -575,8 +603,7 @@ export class StreamingTrack {
     const r = this.run;
     if (!r) return;
     r.cancelled = true;
-    if (r.fullDownloadTimer !== null) clearTimeout(r.fullDownloadTimer);
-    r.fullDownloadTimer = null;
+    this.clearDownloadCue(r);
     r.abort.abort();
     r.stream?.cancel();
     r.wake?.();
@@ -979,6 +1006,8 @@ export class StreamingTrack {
     run.pausedAt = at;
     run.startAt = null;
     this.stopNodes(run);
+    // Out of audio: it needs the rest now, whatever its download limit said.
+    this.liftDownloadLimit(run);
     this.stats.stalls++;
     this.debug(`streaming: stalled at ${(at / this.rate).toFixed(2)} s into the run, rebuffering`);
     this.cb.onStall(true);
