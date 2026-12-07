@@ -433,6 +433,63 @@ describe('StreamingTrack', () => {
     await vi.waitFor(() => expect(src.index.count).toBeGreaterThan(held + 5000), { timeout: 3000 });
   });
 
+  /**
+   * Park the pump the way an asynchronous decoder does: it reads every frame
+   * the limited download has, then waits on the source for the next one,
+   * where nothing but the limit lifting wakes it.
+   */
+  function parkPumpAtLimit(t: unknown): void {
+    (t as { enoughAhead: () => boolean }).enoughAhead = () => false;
+  }
+
+  it('lifts the download limit when the AudioContext reaches it, with the pump parked', async () => {
+    const file = mp3(20000);
+    serve(file);
+    const { c, t, src } = setup(file);
+    parkPumpAtLimit(t);
+    await t.prepare(0, null, { exact: true });
+    const rate = 44100;
+    const startIn = 300;
+    const before = nodes(c).length;
+    t.play(
+      Math.round((c as unknown as { currentTime: number }).currentTime * rate) + startIn * rate
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    const held = src.index.count;
+    expect(held).toBeLessThan(3000);
+    // The cue: one silent node, started where the limit is to lift.
+    const cue = nodes(c)[before];
+    expect(cue.start).toHaveBeenCalledWith(
+      (c as unknown as { currentTime: number }).currentTime + startIn - 60
+    );
+    advanceTime(startIn - 60);
+    cue.simulateEnded();
+    await vi.waitFor(() => expect(src.index.count).toBeGreaterThan(held + 5000), { timeout: 3000 });
+  });
+
+  it('a run that stalls with its download still limited lifts the limit', async () => {
+    const file = mp3(20000);
+    serve(file);
+    const { c, t, src, events } = setup(file);
+    parkPumpAtLimit(t);
+    await t.prepare(0, null, { exact: true });
+    const rate = 44100;
+    const startIn = 300;
+    const before = nodes(c).length;
+    t.play(
+      Math.round((c as unknown as { currentTime: number }).currentTime * rate) + startIn * rate
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    const held = src.index.count;
+    // The cue never ends (whatever the reason): the run plays its preload out.
+    nodes(c)[before].onended = null;
+    advanceTime(startIn);
+    await playOut(c, () => events.includes('stall:true'));
+    expect(events).toContain('stall:true');
+    await vi.waitFor(() => expect(src.index.count).toBeGreaterThan(held + 5000), { timeout: 3000 });
+    await vi.waitFor(() => expect(events).toContain('stall:false'), { timeout: 3000 });
+  });
+
   it('reports how far the run has decoded ahead of its position', async () => {
     const file = mp3(400);
     serve(file);
