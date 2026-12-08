@@ -465,7 +465,9 @@ export class Mp3Decoding implements PcmSource {
           if (!run.exact && run.nextFrame < 0) {
             const est = estimateLanding(info, f.offset);
             run.nextFrame = est.frame;
-            run.keepFrom = est.keepFrom;
+            // From the time asked for, not the first whole frame after the
+            // pre-roll (in the estimated numbering; exact for CBR).
+            run.keepFrom = Math.max(run.keepFrom, est.keepFrom);
             this.align(run);
             run.landing = { byte: f.offset, frame: est.frame };
             debug(`streaming: estimated landing frame ${est.frame} at byte ${f.offset}`);

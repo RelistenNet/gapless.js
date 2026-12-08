@@ -4,6 +4,7 @@ import {
   rawAt,
   rawEnd,
   planSeek,
+  planStart,
   estimateLanding,
   chunkWhen,
   nextChunkLength,
@@ -148,5 +149,50 @@ describe('TailHoldback', () => {
   it('passes through with n = 0', () => {
     const x = [Float32Array.of(1, 2, 3)];
     expect(new TailHoldback(0).push(x)).toBe(x);
+  });
+});
+
+describe('seeking past the download in a CBR file (LAME Info header)', () => {
+  // 192 kbit/s at 44.1 kHz: frames of 626 or 627 bytes, 626.94 on average.
+  const frames = 4594;
+  const perFrame = (144 * 192000) / 44100;
+  const audioOffset = 627;
+  const cbr: StreamInfo = {
+    ...info,
+    firstFrameOffset: 0,
+    audioOffset,
+    xing: {
+      ...info.xing!,
+      tag: 'Info',
+      frames,
+      bytes: audioOffset + Math.round(frames * perFrame),
+    },
+    totalFrames: frames,
+    totalSamples: frames * 1152 - info.startTrim - info.endTrim,
+  };
+  /** Where LAME puts frame k: padding keeps the running total on the average. */
+  const frameStart = (k: number) => audioOffset + Math.floor(k * perFrame);
+
+  it('fetches from the exact byte of the first pre-roll frame', () => {
+    const p = planStart(cbr, 90, { count: 100, downloadedTo: 60_000, complete: false });
+    expect(p.mode).toBe('estimate');
+    if (p.mode !== 'estimate') return;
+    const target = rawAt(cbr, 90);
+    const first = Math.floor(target / 1152) - SEEK_PREROLL_FRAMES;
+    // Just before that frame's header, so it is the first one found.
+    expect(p.byte).toBeLessThanOrEqual(frameStart(first));
+    expect(p.byte).toBeGreaterThan(frameStart(first) - 4);
+    expect(p.keepFrom).toBe(target);
+  });
+
+  it('knows exactly which frame a byte is, so the landing needs no correction', () => {
+    for (const k of [1, 37, 1000, 3446, 4500]) {
+      expect(estimateLanding(cbr, frameStart(k)).frame).toBe(k);
+    }
+  });
+
+  it('a VBR file still goes by the TOC', () => {
+    const p = planStart(info, 300, { count: 1000, downloadedTo: 400_000, complete: false });
+    expect(p.mode).toBe('estimate');
   });
 });
