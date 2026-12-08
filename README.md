@@ -1,7 +1,5 @@
 <img src="./artifacts/icon.svg" width="64" height="64" alt="gapless.js logo">
 
-![gapless.js diagram](./artifacts/graph.svg)
-
 # Gapless.js
 
 [![CI](https://github.com/RelistenNet/gapless.js/actions/workflows/ci.yml/badge.svg)](https://github.com/RelistenNet/gapless.js/actions/workflows/ci.yml)
@@ -98,6 +96,7 @@ const player = new Queue({
 | `currentTrack`      | `TrackInfo \| undefined` | Snapshot of the current track                  |
 | `currentTrackIndex` | `number`                 | Index of the current track                     |
 | `tracks`            | `readonly TrackInfo[]`   | Snapshot of all tracks                         |
+| `status`            | `QueueStatus`            | `'idle'`, `'playing'`, `'paused'` or `'ended'` |
 | `isPlaying`         | `boolean`                | Whether the queue is playing                   |
 | `isPaused`          | `boolean`                | Whether the queue is paused                    |
 | `volume`            | `number`                 | Current volume                                 |
@@ -208,7 +207,6 @@ interface TrackInfo {
 
 ```typescript
 player.addTrack('https://example.com/track.mp3', {
-  skipHEAD: true, // Skip HEAD request for URL resolution
   metadata: {
     title: 'Track Title',
     artist: 'Artist',
@@ -271,8 +269,6 @@ The `playbackMethod` option controls how audio is rendered:
 
 STREAMING needs the files to be MP3, served with CORS headers and `Range` support. A file that isn't plays on an `<audio>` element instead (with an `onDebug` note), and the transitions into and out of it are cuts rather than gapless. Files with a LAME header join sample-exactly; without one, a join can be off by a few milliseconds. STREAMING plays at rate 1: `playbackRate` and `setPlaybackRate` are ignored. `onBuffering` reports when the current track runs out of audio on a slow connection, and when it resumes.
 
-`'HYBRID'` and `'WEBAUDIO_ONLY'` (v5 alphas and earlier) are deprecated and play as `'STREAMING'`.
-
 ## Preload Count
 
 Control how many tracks are preloaded ahead of the current track. The default, 1, is the next track: all gapless playback needs. Raise it to ride out a flaky connection.
@@ -303,28 +299,6 @@ player.play();
 player.setPlaybackRate(2); // Change to 2x mid-playback
 console.log(player.playbackRate); // 2
 ```
-
-## Migration from v3
-
-v4 is a complete rewrite. The public API has changed:
-
-| v3                                      | v4                                                    |
-| --------------------------------------- | ----------------------------------------------------- |
-| `import GaplessQueue from 'gapless.js'` | `import Queue from 'gapless'` (or `import { Queue }`) |
-| `player.playNext()`                     | `player.next()`                                       |
-| `player.playPrevious()`                 | `player.previous()`                                   |
-| `player.resetCurrentTrack()`            | `player.seek(0)`                                      |
-| `player.disableWebAudio()`              | Pass `playbackMethod: 'HTML5_ONLY'` in constructor    |
-| `player.nextTrack`                      | `player.tracks[player.currentTrackIndex + 1]`         |
-| `track.completeState`                   | Callbacks now receive `TrackInfo` objects             |
-| Callbacks receive Track instances       | Callbacks receive plain `TrackInfo` data snapshots    |
-
-### Key differences
-
-- **ESM only**: Published as ES module only. No CommonJS build.
-- **TrackInfo**: All callbacks and getters return plain data objects (`TrackInfo`) instead of Track class instances.
-- **Media Session**: Built-in support for the Media Session API via `trackMetadata`.
-- **Volume**: Volume is now set via `setVolume(n)` and readable via the `volume` getter.
 
 ## License
 

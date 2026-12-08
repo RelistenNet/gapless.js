@@ -25,6 +25,7 @@ import type {
   TrackMetadata,
   PlaybackMethod,
   PlaybackType,
+  QueueStatus,
 } from './types';
 
 /** How fast the output fades when the page is going away (see _onPageHide). */
@@ -37,8 +38,6 @@ const FADE_DRIFT_SEC = 0.25;
 const CROSSFADE_LEAD_SEC = 0.05;
 
 /** Whether a track still plays what `e` describes (same file, same clip). */
-type QueueStatus = 'idle' | 'playing' | 'paused' | 'ended';
-
 function sameSource(t: Track, e: Entry): boolean {
   return t.sourceUrl === e.url && t.clipStart === (e.start ?? 0) && t.clipEnd === (e.end ?? null);
 }
@@ -209,11 +208,9 @@ export class Queue implements TrackQueueRef {
     this._volume = Math.min(1, Math.max(0, initialVolume));
     this._preloadNumTracks = Math.max(0, preloadNumTracks);
     this._playbackRate = Math.min(4, Math.max(0.25, initialPlaybackRate));
-    // HYBRID and WEBAUDIO_ONLY are gone: streaming does what they did.
-    const playbackMethod = requestedMethod === 'HTML5_ONLY' ? 'HTML5_ONLY' : 'STREAMING';
-    if (requestedMethod !== playbackMethod) {
-      onDebug?.(`playbackMethod '${requestedMethod}' is deprecated: playing STREAMING`);
-    }
+    // Anything but HTML5_ONLY streams (an old 'HYBRID' from plain JS included).
+    const playbackMethod: PlaybackMethod =
+      requestedMethod === 'HTML5_ONLY' ? 'HTML5_ONLY' : 'STREAMING';
     this.playbackMethod = playbackMethod;
     this._onBuffering = onBuffering;
     this._streamingOptions = streaming ?? {};
@@ -349,7 +346,6 @@ export class Queue implements TrackQueueRef {
       trackUrl: url,
       queue: this,
       key: options.key ?? this._newKey(),
-      skipHEAD: options.skipHEAD,
       metadata,
       start: options.start,
       end: options.end,
@@ -522,7 +518,6 @@ export class Queue implements TrackQueueRef {
         key: t.key,
         url: t.sourceUrl,
         metadata: t.metadata,
-        ...(t.skipHEAD ? { skipHEAD: true } : {}),
         ...(t.clipStart > 0 ? { start: t.clipStart } : {}),
         ...(t.clipEnd !== null ? { end: t.clipEnd } : {}),
         ...(t.crossfadeIn !== null ? { crossfade: t.crossfadeIn } : {}),
@@ -650,19 +645,9 @@ export class Queue implements TrackQueueRef {
     return this._playbackRate;
   }
 
-  /** The queue's status, with positions derived for debugging. */
-  get queueSnapshot(): {
-    state: string;
-    context: { currentTrackIndex: number; trackCount: number; currentKey: string | null };
-  } {
-    return {
-      state: this._status,
-      context: {
-        currentTrackIndex: this.currentTrackIndex,
-        trackCount: this._tracks.length,
-        currentKey: this.currentKey,
-      },
-    };
+  /** idle, playing, paused or ended (see QueueStatus). */
+  get status(): QueueStatus {
+    return this._status;
   }
 
   // --------------------------------------------------------------------------
@@ -1088,7 +1073,6 @@ export class Queue implements TrackQueueRef {
       trackUrl: e.url,
       queue: this,
       key: e.key,
-      skipHEAD: e.skipHEAD,
       metadata: e.metadata ?? {},
       start: e.start,
       end: e.end,

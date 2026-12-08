@@ -122,8 +122,8 @@ describe('setEntries', () => {
     const { q } = await playingWithScheduledNext();
     q.setEntries([]);
     expect(q.keys).toEqual([]);
-    expect(q.queueSnapshot.context.trackCount).toBe(0);
-    expect(q.queueSnapshot.state).toBe('idle');
+    expect(q.keys.length).toBe(0);
+    expect(q.status).toBe('idle');
     expect(q.isPlaying).toBe(false);
   });
 });

@@ -38,7 +38,7 @@ function queueFrom(
   }
   return {
     q,
-    state: () => q.queueSnapshot.state,
+    state: () => q.status,
     current: () => nameOf(internal._current),
     keyOf,
     /** The current track reports its end. */

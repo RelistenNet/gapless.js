@@ -75,8 +75,20 @@ function pickOp(rand: () => number, weights: Weights): OpName {
 // Invariant checker
 // ---------------------------------------------------------------------------
 
+/** The queue's status and positions, in one object. */
+function snapOf(q: Queue) {
+  return {
+    state: q.status,
+    context: {
+      currentTrackIndex: q.currentTrackIndex,
+      trackCount: q.keys.length,
+      currentKey: q.currentKey,
+    },
+  };
+}
+
 function checkInvariants(queue: Queue, opDescription: string, seed: number): void {
-  const snap = queue.queueSnapshot;
+  const snap = snapOf(queue);
   type T = {
     key: string;
     webAudioLoadingState: string;
@@ -268,7 +280,7 @@ function executeOp(queue: Queue, op: OpName, rand: () => number): string {
     case 'trackEnded': {
       if (trackCount === 0) return 'trackEnded(skip-empty)';
       const currentTrack = (queue as unknown as { _tracks: { index: number }[] })._tracks[
-        queue.queueSnapshot.context.currentTrackIndex
+        snapOf(queue).context.currentTrackIndex
       ];
       if (currentTrack) {
         queue.onTrackEnded(currentTrack as never);
@@ -288,7 +300,7 @@ function executeOp(queue: Queue, op: OpName, rand: () => number): string {
     case 'bigJump': {
       if (trackCount === 0) return 'bigJump(skip-empty)';
       // Jump to a random track far from current
-      const cur = queue.queueSnapshot.context.currentTrackIndex;
+      const cur = snapOf(queue).context.currentTrackIndex;
       const offset = Math.floor(rand() * trackCount * 0.7) + Math.floor(trackCount * 0.3);
       const target = (cur + offset) % trackCount;
       const playImm = rand() > 0.3;
@@ -755,11 +767,11 @@ describe('Bug regressions', () => {
       const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'], playbackMethod: 'HTML5_ONLY' });
       // Navigate to last track
       q.gotoTrack(2, true);
-      expect(q.queueSnapshot.context.currentTrackIndex).toBe(2);
+      expect(snapOf(q).context.currentTrackIndex).toBe(2);
 
       // Remove the last track (which is current)
       q.removeTrack(2);
-      const snap = q.queueSnapshot;
+      const snap = snapOf(q);
       expect(snap.context.trackCount).toBe(2);
       expect(snap.context.currentTrackIndex).toBeLessThan(2);
       expect(snap.context.currentTrackIndex).toBeGreaterThanOrEqual(0);
@@ -769,7 +781,7 @@ describe('Bug regressions', () => {
     it('removing the only track leaves index at 0', () => {
       const q = new Queue({ tracks: ['a.mp3'], playbackMethod: 'HTML5_ONLY' });
       q.removeTrack(0);
-      const snap = q.queueSnapshot;
+      const snap = snapOf(q);
       expect(snap.context.trackCount).toBe(0);
       expect(snap.context.currentTrackIndex).toBe(0);
       q.destroy();
@@ -778,12 +790,12 @@ describe('Bug regressions', () => {
     it('removing a track after current does not push index out of bounds', () => {
       const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], playbackMethod: 'HTML5_ONLY' });
       q.gotoTrack(1, true);
-      expect(q.queueSnapshot.context.currentTrackIndex).toBe(1);
+      expect(snapOf(q).context.currentTrackIndex).toBe(1);
 
       // Remove track 1 (the current/last track)
       q.removeTrack(1);
-      expect(q.queueSnapshot.context.currentTrackIndex).toBe(0);
-      expect(q.queueSnapshot.context.trackCount).toBe(1);
+      expect(snapOf(q).context.currentTrackIndex).toBe(0);
+      expect(snapOf(q).context.trackCount).toBe(1);
       q.destroy();
     });
 
@@ -795,15 +807,15 @@ describe('Bug regressions', () => {
       q.gotoTrack(3, true);
 
       for (let i = 3; i >= 0; i--) {
-        const snap = q.queueSnapshot;
+        const snap = snapOf(q);
         if (snap.context.trackCount > 0) {
           const idx = snap.context.currentTrackIndex;
           expect(idx).toBeLessThan(snap.context.trackCount);
           q.removeTrack(idx);
         }
       }
-      expect(q.queueSnapshot.context.trackCount).toBe(0);
-      expect(q.queueSnapshot.context.currentTrackIndex).toBe(0);
+      expect(snapOf(q).context.trackCount).toBe(0);
+      expect(snapOf(q).context.currentTrackIndex).toBe(0);
       q.destroy();
     });
   });
@@ -830,10 +842,10 @@ describe('Bug regressions', () => {
       const trackB = getTracks(q)[0];
       expect(trackB).not.toBe(trackA);
 
-      const snapBefore = q.queueSnapshot;
+      const snapBefore = snapOf(q);
       // Simulate old trackA firing onTrackEnded — should be ignored
       q.onTrackEnded(trackA as never);
-      const snapAfter = q.queueSnapshot;
+      const snapAfter = snapOf(q);
 
       expect(snapAfter.context.currentTrackIndex).toBe(snapBefore.context.currentTrackIndex);
       q.destroy();
@@ -845,13 +857,13 @@ describe('Bug regressions', () => {
     it('TRACK_ENDED on last track transitions to ended state', () => {
       const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], playbackMethod: 'HTML5_ONLY' });
       q.gotoTrack(1, true);
-      expect(q.queueSnapshot.state).toBe('playing');
+      expect(snapOf(q).state).toBe('playing');
 
       // Simulate track ending
       const lastTrack = getTracks(q)[1];
       q.onTrackEnded(lastTrack as never);
 
-      const snap = q.queueSnapshot;
+      const snap = snapOf(q);
       expect(snap.state).toBe('ended');
       // Index should not exceed trackCount - 1
       expect(snap.context.currentTrackIndex).toBeLessThan(snap.context.trackCount);
@@ -861,12 +873,12 @@ describe('Bug regressions', () => {
     it('TRACK_ENDED on middle track advances to next', () => {
       const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'], playbackMethod: 'HTML5_ONLY' });
       q.gotoTrack(0, true);
-      expect(q.queueSnapshot.state).toBe('playing');
+      expect(snapOf(q).state).toBe('playing');
 
       const firstTrack = getTracks(q)[0];
       q.onTrackEnded(firstTrack as never);
 
-      const snap = q.queueSnapshot;
+      const snap = snapOf(q);
       expect(snap.state).toBe('playing');
       expect(snap.context.currentTrackIndex).toBe(1);
       q.destroy();
@@ -923,11 +935,11 @@ describe('Bug regressions', () => {
     it('playing → idle when last track removed', () => {
       const q = new Queue({ tracks: ['a.mp3'], playbackMethod: 'HTML5_ONLY' });
       q.play();
-      expect(q.queueSnapshot.state).toBe('playing');
+      expect(snapOf(q).state).toBe('playing');
 
       q.removeTrack(0);
-      expect(q.queueSnapshot.state).toBe('idle');
-      expect(q.queueSnapshot.context.trackCount).toBe(0);
+      expect(snapOf(q).state).toBe('idle');
+      expect(snapOf(q).context.trackCount).toBe(0);
       q.destroy();
     });
 
@@ -935,39 +947,39 @@ describe('Bug regressions', () => {
       const q = new Queue({ tracks: ['a.mp3'], playbackMethod: 'HTML5_ONLY' });
       q.play();
       q.pause();
-      expect(q.queueSnapshot.state).toBe('paused');
+      expect(snapOf(q).state).toBe('paused');
 
       q.removeTrack(0);
-      expect(q.queueSnapshot.state).toBe('idle');
-      expect(q.queueSnapshot.context.trackCount).toBe(0);
+      expect(snapOf(q).state).toBe('idle');
+      expect(snapOf(q).context.trackCount).toBe(0);
       q.destroy();
     });
 
     it('playing with 3 tracks → idle after removing all', () => {
       const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'], playbackMethod: 'HTML5_ONLY' });
       q.play();
-      expect(q.queueSnapshot.state).toBe('playing');
+      expect(snapOf(q).state).toBe('playing');
 
       q.removeTrack(0);
-      expect(q.queueSnapshot.state).toBe('playing');
+      expect(snapOf(q).state).toBe('playing');
       q.removeTrack(0);
-      expect(q.queueSnapshot.state).toBe('playing');
+      expect(snapOf(q).state).toBe('playing');
       q.removeTrack(0);
-      expect(q.queueSnapshot.state).toBe('idle');
+      expect(snapOf(q).state).toBe('idle');
       q.destroy();
     });
 
     it('removing current track while playing continues with next', () => {
       const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'], playbackMethod: 'HTML5_ONLY' });
       q.gotoTrack(1, true);
-      expect(q.queueSnapshot.state).toBe('playing');
-      expect(q.queueSnapshot.context.currentTrackIndex).toBe(1);
+      expect(snapOf(q).state).toBe('playing');
+      expect(snapOf(q).context.currentTrackIndex).toBe(1);
 
       // Remove current track — should continue playing the replacement
       q.removeTrack(1);
-      expect(q.queueSnapshot.state).toBe('playing');
-      expect(q.queueSnapshot.context.trackCount).toBe(2);
-      expect(q.queueSnapshot.context.currentTrackIndex).toBeLessThan(2);
+      expect(snapOf(q).state).toBe('playing');
+      expect(snapOf(q).context.trackCount).toBe(2);
+      expect(snapOf(q).context.currentTrackIndex).toBeLessThan(2);
       q.destroy();
     });
   });
@@ -980,11 +992,11 @@ describe('Bug regressions', () => {
       q.play();
       const track = getTracks(q)[0];
       q.onTrackEnded(track as never);
-      expect(q.queueSnapshot.state).toBe('ended');
+      expect(snapOf(q).state).toBe('ended');
 
       q.addTrack('b.mp3');
-      expect(q.queueSnapshot.state).toBe('paused');
-      expect(q.queueSnapshot.context.trackCount).toBe(2);
+      expect(snapOf(q).state).toBe('paused');
+      expect(snapOf(q).context.trackCount).toBe(2);
       q.destroy();
     });
 
@@ -993,11 +1005,11 @@ describe('Bug regressions', () => {
       q.play();
       const track = getTracks(q)[0];
       q.onTrackEnded(track as never);
-      expect(q.queueSnapshot.state).toBe('ended');
+      expect(snapOf(q).state).toBe('ended');
 
       q.addTrack('b.mp3');
       q.play();
-      expect(q.queueSnapshot.state).toBe('playing');
+      expect(snapOf(q).state).toBe('playing');
       q.destroy();
     });
 
@@ -1010,8 +1022,8 @@ describe('Bug regressions', () => {
       q.addTrack('b.mp3');
       q.addTrack('c.mp3');
       q.addTrack('d.mp3');
-      expect(q.queueSnapshot.state).toBe('paused');
-      expect(q.queueSnapshot.context.trackCount).toBe(4);
+      expect(snapOf(q).state).toBe('paused');
+      expect(snapOf(q).context.trackCount).toBe(4);
       q.destroy();
     });
   });

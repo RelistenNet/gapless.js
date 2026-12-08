@@ -21,7 +21,6 @@ const SECTIONS = [
   ['preloading', 'Preloading'],
   ['playback-rate', 'Playback rate'],
   ['autoplay', 'Autoplay'],
-  ['migration', 'Migrating from v3'],
 ] as const;
 
 function Section({ id, title, children }: { id: string; title: string; children: ReactNode }) {
@@ -321,8 +320,6 @@ export function usePlayer(urls: string[]) {
             />
             <CodeBlock title="AddTrackOptions">{`
 player.addTrack('https://example.com/encore.mp3', {
-  // Skip the HEAD request used to resolve redirects, if the URL is already final.
-  skipHEAD: true,
   metadata: { title: 'Ripple', artist: 'Grateful Dead' },
 });
 
@@ -475,27 +472,6 @@ const player = new Queue({
   onPlayBlocked: () => showPlayButton(),
 });
 `}</CodeBlock>
-          </Section>
-
-          <Section id="migration" title="Migrating from v3">
-            <p>
-              v4 is a complete rewrite. It’s ESM only, callbacks receive plain{' '}
-              <Code>TrackInfo</Code> objects instead of <Code>Track</Code> instances, and Media
-              Session support is built in.
-            </p>
-            <Table
-              head={['v3', 'v4']}
-              code={[0, 1]}
-              rows={[
-                ["import GaplessQueue from 'gapless.js'", "import Queue from 'gapless'"],
-                ['player.playNext()', 'player.next()'],
-                ['player.playPrevious()', 'player.previous()'],
-                ['player.resetCurrentTrack()', 'player.seek(0)'],
-                ['player.disableWebAudio()', "playbackMethod: 'HTML5_ONLY'"],
-                ['player.nextTrack', 'player.tracks[player.currentTrackIndex + 1]'],
-                ['track.completeState', 'TrackInfo'],
-              ]}
-            />
           </Section>
         </article>
       </div>

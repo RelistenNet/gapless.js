@@ -18,7 +18,7 @@ import { playersFor } from '../fakeStreaming';
 const flush = async (n = 20) => {
   for (let i = 0; i < n; i++) await new Promise((r) => setTimeout(r, 0));
 };
-const entry = (key: string): Entry => ({ key, url: `${key}.mp3`, skipHEAD: true });
+const entry = (key: string): Entry => ({ key, url: `${key}.mp3` });
 
 // oxlint-disable-next-line typescript/no-explicit-any
 type Internal = any;

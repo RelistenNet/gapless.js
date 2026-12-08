@@ -12,9 +12,14 @@ export type PlaybackType = 'HTML5' | 'WEBAUDIO';
  *   Range support, no CORS, no decoder) plays on an <audio> element, and the
  *   transitions into and out of it are not gapless.
  * - `'HTML5_ONLY'`: <audio> elements only. Not gapless; any playback rate.
- * - `'HYBRID'`, `'WEBAUDIO_ONLY'`: deprecated, play as `'STREAMING'`.
  */
-export type PlaybackMethod = 'STREAMING' | 'HTML5_ONLY' | 'HYBRID' | 'WEBAUDIO_ONLY';
+export type PlaybackMethod = 'STREAMING' | 'HTML5_ONLY';
+
+/**
+ * Where the queue is: nothing started (or emptied), playing, paused, or
+ * past the end of its last entry.
+ */
+export type QueueStatus = 'idle' | 'playing' | 'paused' | 'ended';
 
 export type WebAudioLoadingState = 'NONE' | 'LOADING' | 'LOADED' | 'ERROR';
 
@@ -89,11 +94,6 @@ export interface GaplessOptions {
 
 /** Options for dynamically adding a track. */
 export interface AddTrackOptions {
-  /**
-   * Skip the HEAD request used to resolve redirects.
-   * Set true when the URL is already a direct, final URL.
-   */
-  skipHEAD?: boolean;
   metadata?: TrackMetadata;
   /** Stable identity for key-based edits. Generated when omitted. */
   key?: string;
@@ -136,7 +136,6 @@ export interface Entry {
   key: string;
   url: string;
   metadata?: TrackMetadata;
-  skipHEAD?: boolean;
   /** Seconds into the file to start playing from. Defaults to 0. */
   start?: number;
   /**

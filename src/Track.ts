@@ -101,7 +101,6 @@ export class Track {
   readonly clipStart: number;
   /** End of the clip in file seconds, or null to play to the end of the file. */
   readonly clipEnd: number | null;
-  readonly skipHEAD: boolean;
   readonly queueRef: TrackQueueRef;
 
   private readonly _url: string;
@@ -123,7 +122,6 @@ export class Track {
     trackUrl: string;
     queue: TrackQueueRef;
     key?: string;
-    skipHEAD?: boolean;
     metadata?: TrackMetadata;
     /** Seconds into the file to start playing from. */
     start?: number;
@@ -144,7 +142,6 @@ export class Track {
     // Queue always passes a key; this fallback is for a Track built on its own.
     this.key = opts.key ?? `track-${++_autoKey}`;
     this._url = opts.trackUrl;
-    this.skipHEAD = opts.skipHEAD ?? false;
     this.metadata = opts.metadata ?? {};
     this.queueRef = opts.queue;
     this._engine =
@@ -208,11 +205,6 @@ export class Track {
 
   preload(): void {
     this._engine.preload();
-  }
-
-  seekToEnd(secondsFromEnd = 6): void {
-    const dur = this.duration;
-    if (!isNaN(dur) && dur > secondsFromEnd) this.seek(dur - secondsFromEnd);
   }
 
   /**

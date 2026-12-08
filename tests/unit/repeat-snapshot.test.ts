@@ -31,7 +31,7 @@ describe('repeat off', () => {
     const { q, internal } = queueOf(['a', 'b']);
     q.goto('b', { play: true });
     endCurrent(internal);
-    expect(q.queueSnapshot.state).toBe('ended');
+    expect(q.status).toBe('ended');
   });
 
   it('next() at the end is a no-op', () => {
@@ -86,7 +86,7 @@ describe("repeat 'all'", () => {
     expect(cancel).toHaveBeenCalled();
     expect(internal._scheduledNext).toBeNull();
     endCurrent(internal);
-    expect(q.queueSnapshot.state).toBe('ended');
+    expect(q.status).toBe('ended');
   });
 
   it('over a single entry restarts it', () => {
@@ -182,14 +182,6 @@ describe('snapshot / restore', () => {
     q.goto('a', { startTime: 5 });
     q.restore({ entries: ['a', 'b'].map(entry), currentKey: 'a', currentTime: 30, repeat: 'off' });
     expect(q.currentTrack?.currentTime).toBe(30);
-  });
-
-  it('keeps skipHEAD', () => {
-    const q = new Queue();
-    q.setEntries([{ key: 'a', url: 'a.mp3', skipHEAD: true }, entry('b')]);
-    const [a, b] = q.snapshot().entries;
-    expect(a.skipHEAD).toBe(true);
-    expect(b.skipHEAD).toBeUndefined();
   });
 });
 
@@ -323,7 +315,7 @@ describe('going to an entry without playing, while playing', () => {
     q.play();
     q.setEntries(['x', 'y'].map(entry), { startKey: 'y', play: false });
     expect(q.currentKey).toBe('y');
-    expect(q.queueSnapshot.state).toBe('paused');
+    expect(q.status).toBe('paused');
     expect(q.isPlaying).toBe(false);
     // …and play() recovers.
     q.play();
@@ -336,7 +328,7 @@ describe('going to an entry without playing, while playing', () => {
     q.play();
     q.gotoTrack(1, false);
     expect(q.currentKey).toBe('b');
-    expect(q.queueSnapshot.state).toBe('paused');
+    expect(q.status).toBe('paused');
     expect(internal._tracks[0].isPlaying).toBe(false);
     q.play();
     expect(internal._currentTrack.isPlaying).toBe(true);

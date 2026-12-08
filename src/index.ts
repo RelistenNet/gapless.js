@@ -14,6 +14,8 @@ export type {
   TrackInfo,
   TrackMetadata,
   PlaybackType,
+  PlaybackMethod,
+  QueueStatus,
   WebAudioLoadingState,
   StreamingTrackInfo,
 } from './types';

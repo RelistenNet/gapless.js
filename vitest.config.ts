@@ -10,7 +10,6 @@ export default defineConfig({
       provider: 'v8',
       reporter: ['text', 'lcov'],
       include: ['src/**/*.ts'],
-      exclude: ['src/gapless.js'],
     },
     // Browser-mode integration tests are run separately via playwright
     // (see package.json test:integration script)

@@ -128,27 +128,6 @@ describe('playbackMethod', () => {
     expect((t.audio as unknown as MockAudioElement).play).toHaveBeenCalled();
     expect(playersFor('a.mp3')).toHaveLength(0);
   });
-
-  it.each(['HYBRID', 'WEBAUDIO_ONLY'] as const)(
-    "deprecated '%s' plays as STREAMING, with a debug note",
-    async (method) => {
-      const debug: string[] = [];
-      const q = new Queue({
-        tracks: ['a.mp3'],
-        playbackMethod: method,
-        onDebug: (m) => debug.push(m),
-      });
-      expect(q.playbackMethod).toBe('STREAMING');
-      expect(debug.some((m) => m.includes(`'${method}' is deprecated`))).toBe(true);
-      q.play();
-      await flush();
-      const t = tracksOf(q)[0];
-      expect(t.playbackType).toBe('WEBAUDIO');
-      expect(t.machineState).toBe('streaming');
-      expect(t.audio).toBeNull();
-      expect(playersFor('a.mp3')).toHaveLength(1);
-    }
-  );
 });
 
 // ---------------------------------------------------------------------------
