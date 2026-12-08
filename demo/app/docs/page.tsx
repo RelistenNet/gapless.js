@@ -104,10 +104,13 @@ export default function Docs() {
             <CodeBlock>{`pnpm add gapless`}</CodeBlock>
             <p>
               gapless.js is ESM only and ships its own types. Its one dependency,{' '}
-              <a href="https://stately.ai/docs/xstate" className="underline underline-offset-4">
-                XState
+              <a
+                href="https://www.npmjs.com/package/mpg123-decoder"
+                className="underline underline-offset-4"
+              >
+                mpg123-decoder
               </a>
-              , is bundled.
+              , decodes MP3 where WebCodecs can&apos;t.
             </p>
           </Section>
 
@@ -151,21 +154,15 @@ nextButton.addEventListener('click', () => player.next());
               always leaves an audible gap, even when the next file is fully buffered.
             </p>
             <p>
-              By default (<Code>HYBRID</Code> mode), each track starts playing right away through
-              HTML5 audio so there’s no wait. Meanwhile gapless.js fetches and decodes the track
-              with the Web Audio API. Once the decoded buffer is ready it swaps over mid-track
-              without a click. Upcoming tracks are decoded ahead of time, and each one is scheduled
-              on the <Code>AudioContext</Code> clock to start on the exact sample where the previous
-              one ends.
+              So gapless.js decodes each MP3 itself as it downloads, and plays it on the Web Audio{' '}
+              <Code>AudioContext</Code> clock from the first sample. It trims each file’s encoder
+              padding using its LAME header, and starts the next track on the exact sample where the
+              previous one ends. The next track is downloaded and made ready ahead of time.
             </p>
             <p>
-              If the next track isn’t decoded in time (a slow network, or you skipped ahead), it
-              falls back to HTML5 audio for that handoff. You get a small gap instead of silence or
-              an error, and it picks up Web Audio again once the decode finishes.
-            </p>
-            <p>
-              The queue and every track are driven by XState state machines, so playback is always
-              in a known state no matter how fast users mash buttons.
+              A file it can’t stream (not MP3, or served without CORS or <Code>Range</Code> support)
+              plays on an <Code>{'<audio>'}</Code> element instead. The transitions into and out of
+              it are cuts rather than gapless, but it plays.
             </p>
           </Section>
 
@@ -244,7 +241,11 @@ export function usePlayer(urls: string[]) {
                   'Per-track metadata, matched to tracks by index.',
                 ],
                 ['volume', 'number', 'Initial volume, 0–1. Default 1.'],
-                ['playbackRate', 'number', 'Initial playback rate, 0.25–4. Default 1.'],
+                [
+                  'playbackRate',
+                  'number',
+                  'Initial playback rate, 0.25–4. Default 1. HTML5_ONLY only: STREAMING plays at 1.',
+                ],
                 [
                   'preloadNumTracks',
                   'number',
@@ -252,8 +253,8 @@ export function usePlayer(urls: string[]) {
                 ],
                 [
                   'playbackMethod',
-                  "'HYBRID' | 'HTML5_ONLY' | 'WEBAUDIO_ONLY'",
-                  'How audio is rendered. Default HYBRID. See Playback method.',
+                  "'STREAMING' | 'HTML5_ONLY'",
+                  'How audio is rendered. Default STREAMING. See Playback method.',
                 ],
                 [
                   'onProgress',
@@ -412,19 +413,14 @@ interface TrackMetadata {
               head={['Value', 'Behavior', 'Use it for']}
               rows={[
                 [
-                  'HYBRID',
-                  'Starts on HTML5 audio, switches to Web Audio once decoded. The default.',
-                  'Remote files. Instant start and gapless transitions.',
+                  'STREAMING',
+                  'Decodes each MP3 as it downloads and plays it on Web Audio. The default. Plays at rate 1.',
+                  'Gapless and crossfaded playback of remote MP3s.',
                 ],
                 [
                   'HTML5_ONLY',
-                  'HTML5 audio only. No gapless playback.',
+                  '<audio> elements only. Not gapless; any playback rate.',
                   'When Web Audio is unavailable or unwanted.',
-                ],
-                [
-                  'WEBAUDIO_ONLY',
-                  'Web Audio only. Waits for each file to download and decode before playing.',
-                  'Small or local files where loading is instant.',
                 ],
               ]}
             />
@@ -432,9 +428,8 @@ interface TrackMetadata {
 
           <Section id="preloading" title="Preloading">
             <p>
-              gapless.js preloads and decodes the next track by default, which is all gapless
-              playback needs. Each preloaded track holds its decoded audio, about 23 MB per minute,
-              so raise it only for flaky connections. You can change it at any time.
+              gapless.js preloads the next track by default, which is all gapless playback needs.
+              Raise it to ride out a flaky connection. You can change it at any time.
             </p>
             <CodeBlock>{`
 const player = new Queue({ tracks, preloadNumTracks: 2 });

@@ -9,7 +9,6 @@
 
 import { vi, type Mock, beforeEach } from 'vitest';
 import { _resetAudioContext, _setAudioContext } from '../src/utils/audioContext';
-import { _resetBufferCache } from '../src/utils/bufferCache';
 
 // ---------------------------------------------------------------------------
 // Controllable AudioContext clock
@@ -305,9 +304,12 @@ export function mockFetchFailure(): void {
 // ---------------------------------------------------------------------------
 // Install globals before each test
 // ---------------------------------------------------------------------------
-beforeEach(() => {
+beforeEach(async () => {
   resetTime();
-  _resetBufferCache();
+  // Imported here, not at the top: it loads the streaming modules, which a
+  // test's vi.mock (of the decoders, say) must get to first.
+  const { installFakeStreaming } = await import('./fakeStreaming');
+  installFakeStreaming();
 
   // Build a fresh mock AudioContext for this test and inject it directly into
   // the lazy singleton cache. This avoids the `new Ctor()` constructor path

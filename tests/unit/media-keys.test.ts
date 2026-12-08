@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { Queue } from '../../src/Queue';
 import { mockFetchSuccess, MockAudioElement, advanceTime } from '../setup';
+import { playersFor } from '../fakeStreaming';
 
 describe('media key support via silent anchor element', () => {
   it('creates a silent looping audio element when playback starts', async () => {
@@ -43,18 +44,25 @@ describe('media key support via silent anchor element', () => {
     expect(anchor.paused).toBe(false);
   });
 
-  it('anchor stays playing after crossover to webaudio', async () => {
-    mockFetchSuccess();
+  it('anchor stays playing while streaming (no element of its own) and across the handoff', async () => {
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
     q.play();
     for (let i = 0; i < 15; i++) await new Promise((r) => setTimeout(r, 0));
-    advanceTime(0.15); // past the crossover fade, when the element pauses
 
     const tracks = (q as any)._tracks;
-    expect(tracks[0].machineState).toBe('webaudio');
-    expect((tracks[0].audio as MockAudioElement).paused).toBe(true);
+    expect(tracks[0].machineState).toBe('streaming');
+    expect(tracks[0].audio).toBeNull();
 
     const anchor = (q as any)._mediaSessionAnchor as MockAudioElement;
+    expect(anchor.paused).toBe(false);
+
+    // a ends; b, scheduled gapless, plays on.
+    advanceTime(180);
+    playersFor('a.mp3')[0].end();
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(q.currentTrackIndex).toBe(1);
+    expect(q.isPlaying).toBe(true);
+    expect((q as any)._mediaSessionAnchor).toBe(anchor);
     expect(anchor.paused).toBe(false);
   });
 

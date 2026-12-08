@@ -80,17 +80,17 @@ function checkInvariants(queue: Queue, opDescription: string, seed: number): voi
   type T = {
     key: string;
     webAudioLoadingState: string;
-    _actor: { getSnapshot(): { children: Record<string, { getSnapshot(): { value: unknown } }> } };
+    isPlaying: boolean;
   };
   const internal = queue as unknown as {
     _tracks: T[];
     _scheduledNext: T | null;
-    _actor: { getSnapshot(): { context: { current: T | null } } };
+    _current: T | null;
   };
   const tracks = internal._tracks;
   const trackCount = tracks.length;
-  // The machine's own idea of the current track, not a value derived from it.
-  const current = internal._actor.getSnapshot().context.current;
+  // The queue's own current track, not a value derived from it.
+  const current = internal._current;
   const currentIndex = current ? tracks.indexOf(current) : -1;
   const label = `[seed=${seed}] after ${opDescription}`;
 
@@ -177,8 +177,7 @@ function checkInvariants(queue: Queue, opDescription: string, seed: number): voi
   }
 
   // 11e. No track outside the preload window (current + next preloadNumTracks
-  // in play order) is still downloading: displaced downloads are aborted.
-  // Decoding is allowed to finish (the bytes are already here).
+  // in play order) is still being prepared: displaced streams are dropped.
   if (currentIndex !== -1 && snap.state !== 'ended') {
     const inWindow = new Set<number>([currentIndex]);
     for (
@@ -189,12 +188,11 @@ function checkInvariants(queue: Queue, opDescription: string, seed: number): voi
       inWindow.add(i);
     }
     tracks.forEach((t, i) => {
-      if (inWindow.has(i) || t.webAudioLoadingState !== 'LOADING') return;
-      const stage = t._actor.getSnapshot().children.fetchDecode?.getSnapshot().value;
+      if (inWindow.has(i) || t.isPlaying || t === internal._scheduledNext) return;
       expect(
-        stage === 'resolvingUrl' || stage === 'fetching',
-        `${label}: track ${i} (${t.key}) is outside the window but still downloading (${String(stage)})`
-      ).toBe(false);
+        t.webAudioLoadingState,
+        `${label}: track ${i} (${t.key}) is outside the window but still holds a stream`
+      ).not.toBe('LOADING');
     });
   }
 
@@ -437,9 +435,8 @@ const EDIT_WEIGHTS: Weights = {
 };
 
 /**
- * HYBRID mode with real (mocked) decodes, so gapless starts actually get
- * scheduled between edits. Time advances randomly; async work settles
- * between ops.
+ * STREAMING on the fake player, so gapless starts actually get scheduled
+ * between edits. Time advances randomly; async work settles between ops.
  */
 /**
  * fetch mock whose GETs take a seeded random 0–12 event-loop ticks, so many
@@ -511,7 +508,7 @@ describe('Fuzz: key-based edits', () => {
     });
   });
 
-  describe('K: Edits while gapless is scheduled (HYBRID, async, 8 tracks, 400 ops)', () => {
+  describe('K: Edits while gapless is scheduled (STREAMING, async, 8 tracks, 400 ops)', () => {
     it.each(SEEDS)('seed %i', async (seed) => {
       const scheduledSeen = await runAsyncEditFuzz(seed, 8, 400);
       // The scenario is only meaningful if gapless starts actually got

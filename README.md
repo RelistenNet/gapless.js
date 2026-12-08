@@ -7,9 +7,9 @@
 [![CI](https://github.com/RelistenNet/gapless.js/actions/workflows/ci.yml/badge.svg)](https://github.com/RelistenNet/gapless.js/actions/workflows/ci.yml)
 [![Bundle Size](https://deno.bundlejs.com/badge?q=gapless&treeshake=[{+default+}])](https://bundlejs.com/?q=gapless&treeshake=[{+default+}])
 
-Gapless audio player for the web. Takes an array of audio tracks and uses HTML5 audio with the Web Audio API to enable seamless, gapless transitions between tracks.
+Gapless audio player for the web. Takes an array of MP3 tracks, decodes them as they download, and plays them on the Web Audio clock, so one track runs into the next without a gap (or crossfades into it).
 
-Though the earnest goal is not bundle-size driven, it has only one production dependency (xstate) so it operates in a rigid manner according to a well-designed state machine.
+Its one production dependency is mpg123-decoder, a WASM MP3 decoder for browsers whose WebCodecs can't decode MP3.
 
 It has a dead simple API and is easy to get up and running.
 
@@ -60,11 +60,12 @@ const player = new Queue({
   onError: (error) => {}, // Called on audio errors
   onPlayBlocked: () => {}, // Called when autoplay is blocked by the browser
   onDebug: (msg) => {}, // Internal debug messages (development only)
-  playbackMethod: 'HYBRID', // 'HYBRID' | 'HTML5_ONLY' | 'WEBAUDIO_ONLY'
+  onBuffering: (buffering, info) => {}, // The current track ran out of audio (true) or resumed (false)
+  playbackMethod: 'STREAMING', // 'STREAMING' | 'HTML5_ONLY'
   trackMetadata: [], // Per-track metadata (aligned by index)
   volume: 1, // Initial volume, 0.0–1.0
   preloadNumTracks: 1, // Number of tracks to preload ahead (0 to disable)
-  playbackRate: 1, // Initial playback rate, 0.25–4.0
+  playbackRate: 1, // Initial playback rate, 0.25–4.0 (HTML5_ONLY; STREAMING plays at 1)
   repeat: 'off', // 'off' | 'all' | 'one'
   crossfade: 0, // Default crossfade between tracks, in seconds (0 = gapless)
 });
@@ -110,7 +111,7 @@ const player = new Queue({
 ### Editing the queue by key
 
 Every entry has a stable `key`. Editing by key never interrupts the playing
-entry, keeps decoded audio for entries that stay in the queue, and only
+entry, keeps downloaded audio for entries that stay in the queue, and only
 reschedules the gapless transition when the entry after the current one
 changes.
 
@@ -148,9 +149,8 @@ safe at any point:
   cancelled, and the new one is preloaded and scheduled;
 - entries that left the preload window (the current entry plus the next
   `preloadNumTracks`) are unloaded: downloads are aborted, so they don't
-  compete with the entries about to play, and decoded audio is released,
-  since a decoded track takes hundreds of MB. An entry that comes back into
-  the window loads again.
+  compete with the entries about to play, and what they downloaded is
+  released. An entry that comes back into the window loads again.
 
 #### Repeat
 
@@ -226,7 +226,7 @@ Pass `start` and/or `end` (seconds into the file) to play only part of a file. E
 player.addTrack('https://example.com/set.mp3', { start: 754.2, end: 1131.8 });
 ```
 
-Times the queue reports and accepts (`currentTime`, `duration`, `seek`) are relative to the clip, so a clip behaves like a short track. Consecutive clips, from the same file or from different files, join gaplessly on Web Audio. The whole file is still downloaded and decoded, once: clips of the same file share one decoded buffer, which is freed when the last of them unloads. During HTML5 playback (before the decode finishes) the element is silenced exactly at `end` on the AudioContext clock, then paused; in `HTML5_ONLY` mode, where nothing goes through the AudioContext, it is stopped by polling and can run a little past `end` (up to ~250 ms in a background tab). `setEntries` and `restore` rebuild an entry whose `url`, `start` or `end` changed, except the playing one, which keeps playing what it was.
+Times the queue reports and accepts (`currentTime`, `duration`, `seek`) are relative to the clip, so a clip behaves like a short track. Consecutive clips, from the same file or from different files, join gaplessly: a clip starts downloading at `start` and stops exactly at `end`. Clips of the same file share one download. On an `<audio>` element (`HTML5_ONLY`, or a file that can't be streamed) a clip is stopped by polling and can run a little past `end` (up to ~250 ms in a background tab). `setEntries` and `restore` rebuild an entry whose `url`, `start` or `end` changed, except the playing one, which keeps playing what it was.
 
 #### Crossfades
 
@@ -242,9 +242,9 @@ player.setEntries([
 
 The next entry starts `crossfade` seconds before the current one ends, and the two cross on equal-power curves, so the level stays even. The queue moves to the next entry when the current one finishes fading out. The fade is shortened to fit either entry and the time left, and becomes a gapless cut when under 0.1 s is left.
 
-Crossfades don't wait for decoding. A short clip of a long file often isn't decoded by the time its fade starts, so either entry can fade while still streaming over HTML5: the outgoing one fades from its estimated end, and an incoming one not decoded yet starts streaming on a timer, silent until its fade begins. These are accurate to tens of milliseconds rather than to the sample, which you can't hear in a fade. If the decode finishes mid-fade, the entry moves to Web Audio without interrupting it. Fading a streaming entry needs it routed through the AudioContext, as `HYBRID` does when the server sends CORS headers; in `HTML5_ONLY` mode transitions are cuts.
+Both entries must be streaming: an entry playing on an `<audio>` element (`HTML5_ONLY`, or a file that can't be streamed) doesn't fade, and the transition into or out of it is a cut.
 
-Pausing or seeking mid-fade stops the incoming entry; on resume it starts over with a fade over the time left. Skipping to the next entry mid-fade starts it from its beginning. Changing the playback rate mid-fade keeps both entries playing and re-aims the fade at the new end. `setEntries` and `restore` apply a changed `crossfade` to an entry already in the queue.
+Pausing or seeking mid-fade stops the incoming entry; on resume it starts over with a fade over the time left. Skipping to the next entry mid-fade starts it from its beginning. `setEntries` and `restore` apply a changed `crossfade` to an entry already in the queue.
 
 ### `TrackMetadata`
 
@@ -264,25 +264,18 @@ interface TrackMetadata {
 
 The `playbackMethod` option controls how audio is rendered:
 
-| Value                | Behavior                                                    | Use case                                                             |
-| -------------------- | ----------------------------------------------------------- | -------------------------------------------------------------------- |
-| `'HYBRID'` (default) | Starts with HTML5 audio, switches to Web Audio after decode | Remote files — instant playback + gapless transitions                |
-| `'HTML5_ONLY'`       | HTML5 audio exclusively, no Web Audio                       | When Web Audio is unavailable or unwanted; gapless playback disabled |
-| `'WEBAUDIO_ONLY'`    | Web Audio API exclusively, no HTML5 fallback                | Very small or local files where buffering is instant                 |
+| Value                   | Behavior                                                                         | Use case                                               |
+| ----------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| `'STREAMING'` (default) | Decodes each MP3 as it downloads and plays it on Web Audio from the first sample | Gapless and crossfaded playback of remote MP3s         |
+| `'HTML5_ONLY'`          | `<audio>` elements only, no Web Audio                                            | When Web Audio is unavailable or unwanted; not gapless |
 
-```javascript
-// Web Audio only — waits for decode before playing
-const player = new Queue({
-  tracks: ['track1.mp3', 'track2.mp3'],
-  playbackMethod: 'WEBAUDIO_ONLY',
-});
+STREAMING needs the files to be MP3, served with CORS headers and `Range` support. A file that isn't plays on an `<audio>` element instead (with an `onDebug` note), and the transitions into and out of it are cuts rather than gapless. Files with a LAME header join sample-exactly; without one, a join can be off by a few milliseconds. STREAMING plays at rate 1: `playbackRate` and `setPlaybackRate` are ignored. `onBuffering` reports when the current track runs out of audio on a slow connection, and when it resumes.
 
-player.play(); // Waits for decode, then plays via Web Audio
-```
+`'HYBRID'` and `'WEBAUDIO_ONLY'` (v5 alphas and earlier) are deprecated and play as `'STREAMING'`.
 
 ## Preload Count
 
-Control how many tracks are preloaded ahead of the current track. The default, 1, is the next track: all gapless playback needs. Each preloaded track holds its decoded audio, about 23 MB per minute of audio, so raise it only to ride out a flaky connection.
+Control how many tracks are preloaded ahead of the current track. The default, 1, is the next track: all gapless playback needs. Raise it to ride out a flaky connection.
 
 ```javascript
 const player = new Queue({
@@ -297,11 +290,12 @@ player.preloadNumTracks = 3; // Preload 3 ahead
 
 ## Playback Rate
 
-Control the speed of playback (0.25x to 4x). Gapless scheduling automatically adjusts for the current rate:
+Control the speed of playback (0.25x to 4x). `HTML5_ONLY` only: `STREAMING` plays at 1x.
 
 ```javascript
 const player = new Queue({
   tracks: ['a.mp3', 'b.mp3'],
+  playbackMethod: 'HTML5_ONLY',
   playbackRate: 1.5, // Start at 1.5x
 });
 
@@ -327,7 +321,6 @@ v4 is a complete rewrite. The public API has changed:
 
 ### Key differences
 
-- **State machines**: Internally uses [XState](https://xstate.js.org/) for queue and track state management. XState is bundled — no extra dependency needed.
 - **ESM only**: Published as ES module only. No CommonJS build.
 - **TrackInfo**: All callbacks and getters return plain data objects (`TrackInfo`) instead of Track class instances.
 - **Media Session**: Built-in support for the Media Session API via `trackMetadata`.

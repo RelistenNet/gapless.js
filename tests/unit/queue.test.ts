@@ -3,28 +3,67 @@
 //
 // Tests the full Queue public API using mocked audio infrastructure.
 // Verifies callbacks, state transitions, track management, and preloading.
+//
+// STREAMING (the default) runs on the fake streaming player (tests/fakeStreaming):
+// a preloaded track is ready at once, a playing one knows its end at once, and
+// positions follow the mock AudioContext clock (advanceTime). HTML5_ONLY tests
+// drive the <audio> element mocks directly.
 // ---------------------------------------------------------------------------
 
 import { describe, it, expect, vi } from 'vitest';
 import { Queue } from '../../src/Queue';
+import type { Track } from '../../src/Track';
 import type { TrackInfo } from '../../src/types';
-import {
-  MockAudioBuffer,
-  MockAudioContext,
-  MockAudioElement,
-  advanceTime,
-  mockFetchSuccess,
-  mockFetchFailure,
-} from '../setup';
+import { MockAudioContext, MockAudioElement, advanceTime, mockFetchSuccess } from '../setup';
+import { playersFor, setFakeDuration } from '../fakeStreaming';
+import type { FakePlayer } from '../fakeStreaming';
+import { _streamingDeps } from '../../src/engines/StreamingEngine';
 import { _resetAudioContext } from '../../src/utils/audioContext';
 
-// Helper: inject a pre-decoded buffer into a track (bypasses fetch pipeline)
-function injectBuffer(queue: Queue, trackIndex: number, duration = 180): void {
-  const track = (queue as unknown as { _tracks: unknown[] })._tracks[trackIndex] as {
-    audioBuffer: AudioBuffer | null;
-    isBufferLoaded: boolean;
+const SR = 44100;
+
+type InternalQueue = { _tracks: Track[]; _scheduledNextIndex: number | null };
+
+function internal(q: Queue): InternalQueue {
+  return q as unknown as InternalQueue;
+}
+
+/** The <audio> element mock of an HTML5 track. */
+function audioOf(q: Queue, i: number): MockAudioElement {
+  const a = internal(q)._tracks[i].audio;
+  if (!a) throw new Error(`track ${i} has no <audio> element`);
+  return a as unknown as MockAudioElement;
+}
+
+/** The newest fake streaming player for `url`. */
+function player(url: string): FakePlayer {
+  const ps = playersFor(url);
+  if (ps.length === 0) throw new Error(`no fake player for ${url}`);
+  return ps[ps.length - 1];
+}
+
+/** Context times (seconds) `url`'s players were told to start at (null: now). */
+function playStarts(url: string): Array<number | null> {
+  return playersFor(url)
+    .flatMap((p) => p.calls)
+    .filter((c) => c.op === 'play')
+    .map((c) => (c.arg === null ? null : (c.arg as number) / SR));
+}
+
+/** Let queued microtasks (track callbacks, queue notifications) run. */
+async function flush(n = 4): Promise<void> {
+  for (let i = 0; i < n; i++) await Promise.resolve();
+}
+
+/** Tweak each fake player made for `url` as it is created (before its first prepare). */
+function onPlayerFor(url: string, fn: (p: FakePlayer) => void): void {
+  const make = _streamingDeps.createPlayer;
+  _streamingDeps.createPlayer = (o) => {
+    const p = make(o);
+    const fake = p as unknown as FakePlayer;
+    if (fake.source.url === url) fn(fake);
+    return p;
   };
-  track.audioBuffer = new MockAudioBuffer(duration) as unknown as AudioBuffer;
 }
 
 describe('Queue construction', () => {
@@ -117,18 +156,14 @@ describe('Queue navigation', () => {
 
   it('previous() restarts current track if currentTime > 8s', () => {
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    // Preload track 1 so it starts in webaudio state with a real currentTime
-    injectBuffer(q, 1, 180);
-    q.gotoTrack(1, true); // activates track 1 — buffer ready → plays via WebAudio
-    // Simulate being 30 seconds in by seeking
-    const tracks = (q as unknown as { _tracks: unknown[] })._tracks as Array<{
-      seek: (t: number) => void;
-      currentTime: number;
-    }>;
-    tracks[1].seek(30);
+    q.gotoTrack(1, true);
+    q.seek(30);
+    expect(q.currentTrack?.currentTime).toBe(30);
     q.previous();
-    // Should seek to 0, not change track
+    // Seeks to 0 instead of changing track
     expect(q.currentTrackIndex).toBe(1);
+    expect(q.currentTrack?.currentTime).toBe(0);
+    expect(q.isPlaying).toBe(true);
   });
 
   it('gotoTrack() jumps to correct index', () => {
@@ -218,23 +253,37 @@ describe('Queue callbacks', () => {
     expect(onStartNewTrack).toHaveBeenCalledOnce();
   });
 
-  it('calls onError when audio errors', () => {
+  it('calls onError when audio errors (HTML5_ONLY element)', () => {
+    const onError = vi.fn();
+    const q = new Queue({
+      tracks: ['a.mp3'],
+      onError,
+      playbackMethod: 'HTML5_ONLY',
+    });
+    // Trigger the onerror handler directly
+    audioOf(q, 0).onerror?.(new Event('error'));
+    expect(onError).toHaveBeenCalledOnce();
+  });
+
+  it('calls onError when streaming fails and the track falls back', () => {
     const onError = vi.fn();
     const q = new Queue({ tracks: ['a.mp3'], onError });
-    const tracks = (q as unknown as { _tracks: Array<{ audio: HTMLAudioElement }> })._tracks;
-    // Trigger the onerror handler directly
-    tracks[0].audio.onerror?.(new Event('error'));
+    q.play();
+    player('a.mp3').fail(new Error('download failed'));
     expect(onError).toHaveBeenCalledOnce();
+    expect(String(onError.mock.calls[0][0].message)).toContain('download failed');
+    // Still playing, now on an <audio> element
+    expect(q.currentTrack?.playbackType).toBe('HTML5');
+    expect(q.isPlaying).toBe(true);
   });
 
   it('calls onEnded when last track ends', async () => {
     const onEnded = vi.fn();
     const q = new Queue({ tracks: ['a.mp3'], onEnded });
     q.play();
-    // Simulate the track ending
-    const tracks = (q as unknown as { _tracks: Array<{ audio: HTMLAudioElement }> })._tracks;
-    tracks[0].audio.onended?.(new Event('ended'));
-    await Promise.resolve();
+    advanceTime(180);
+    player('a.mp3').end();
+    await flush();
     expect(onEnded).toHaveBeenCalledOnce();
   });
 });
@@ -268,53 +317,48 @@ describe('Queue destroy', () => {
   });
 });
 
-describe('Queue TRACK_ENDED while paused', () => {
-  type InternalTrack = {
-    audioBuffer: AudioBuffer | null;
-    audio: MockAudioElement;
-    isBufferLoaded: boolean;
-  };
-  type InternalQueue = { _tracks: InternalTrack[] };
-
-  // Helper: grab the mock audio element for a given track index
-  function audioOf(q: Queue, i: number): MockAudioElement {
-    return (q as unknown as InternalQueue)._tracks[i].audio as unknown as MockAudioElement;
-  }
+// An <audio> element can still fire 'ended' after the queue paused (its
+// buffered audio drained): the queue moves on but stays paused.
+describe('Queue TRACK_ENDED while paused (HTML5_ONLY)', () => {
+  const html5 = { playbackMethod: 'HTML5_ONLY' } as const;
 
   it('queue stays paused when a non-last track ends while paused', async () => {
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
+    const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'], ...html5 });
     q.play();
     q.pause();
     expect(q.isPaused).toBe(true);
 
-    // Track 0 ends naturally (e.g. buffered audio drained)
     audioOf(q, 0).simulateEnded();
-    await Promise.resolve();
+    await flush();
 
     expect(q.isPaused).toBe(true);
     expect(q.isPlaying).toBe(false);
   });
 
   it('index advances to the next track when a track ends while paused', async () => {
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
+    const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'], ...html5 });
     q.play();
     q.pause();
 
     audioOf(q, 0).simulateEnded();
-    await Promise.resolve();
+    await flush();
 
     expect(q.currentTrackIndex).toBe(1);
   });
 
   it('onStartNewTrack is fired with the next track when ended while paused', async () => {
     const onStartNewTrack = vi.fn();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], onStartNewTrack });
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3'],
+      onStartNewTrack,
+      ...html5,
+    });
     q.play();
     q.pause();
-    onStartNewTrack.mockClear(); // clear the call from play()
+    onStartNewTrack.mockClear();
 
     audioOf(q, 0).simulateEnded();
-    await Promise.resolve();
+    await flush();
 
     expect(onStartNewTrack).toHaveBeenCalledOnce();
     expect(onStartNewTrack.mock.calls[0][0].index).toBe(1);
@@ -322,26 +366,23 @@ describe('Queue TRACK_ENDED while paused', () => {
 
   it('onEnded is called when the last track ends while paused', async () => {
     const onEnded = vi.fn();
-    const q = new Queue({ tracks: ['a.mp3'], onEnded });
+    const q = new Queue({ tracks: ['a.mp3'], onEnded, ...html5 });
     q.play();
     q.pause();
 
     audioOf(q, 0).simulateEnded();
-    await Promise.resolve();
+    await flush();
 
     expect(onEnded).toHaveBeenCalledOnce();
   });
 
   it('play() after a track ends while paused starts the advanced track', async () => {
-    const onStartNewTrack = vi.fn();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], onStartNewTrack });
+    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], ...html5 });
     q.play();
     q.pause();
-    onStartNewTrack.mockClear();
 
     audioOf(q, 0).simulateEnded();
-    await Promise.resolve();
-    // Queue is paused at index 1; pressing play should start track 1
+    await flush();
     q.play();
 
     expect(q.isPlaying).toBe(true);
@@ -351,59 +392,45 @@ describe('Queue TRACK_ENDED while paused', () => {
 
   it('does NOT auto-play onPlayNextTrack when ended while paused', async () => {
     const onPlayNextTrack = vi.fn();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], onPlayNextTrack });
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3'],
+      onPlayNextTrack,
+      ...html5,
+    });
     q.play();
     q.pause();
     onPlayNextTrack.mockClear();
 
     audioOf(q, 0).simulateEnded();
-    await Promise.resolve();
+    await flush();
 
-    // onPlayNextTrack must not fire — user didn't press Next, and the queue is paused
     expect(onPlayNextTrack).not.toHaveBeenCalled();
   });
 });
 
 describe('Queue onTrackEnded resets finished track', () => {
-  type InternalTrack = {
-    audioBuffer: AudioBuffer | null;
-    audio: MockAudioElement;
-    isBufferLoaded: boolean;
-    currentTime: number;
-    _waRefCtxTime: number;
-    _waRefTrackTime: number;
-    seekTarget: number;
-    sourceNode: { simulateEnded(): void } | null;
-  };
-  type InternalQueue = { _tracks: InternalTrack[] };
-
-  function audioOf(q: Queue, i: number): MockAudioElement {
-    return (q as unknown as InternalQueue)._tracks[i].audio as unknown as MockAudioElement;
-  }
-
   it('finished track currentTime resets to 0 after ending', async () => {
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
     q.play();
+    advanceTime(120);
+    expect(q.tracks[0].currentTime).toBe(120);
 
-    // Simulate some playback on track 0
-    audioOf(q, 0).currentTime = 120;
-
-    // Track 0 ends
-    audioOf(q, 0).simulateEnded();
-    await Promise.resolve();
+    advanceTime(60);
+    player('a.mp3').end();
+    await flush();
 
     expect(q.currentTrackIndex).toBe(1);
-    // The finished track should be reset
-    expect(audioOf(q, 0).currentTime).toBe(0);
+    expect(q.tracks[0].currentTime).toBe(0);
   });
 
-  it('finished track machine state resets to idle after ending', () => {
+  it('finished track stops at once and is idle once the queue has moved on', async () => {
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
     q.play();
-
-    audioOf(q, 0).simulateEnded();
-    // Note: track machine state resets synchronously (HTML5_ENDED → idle),
-    // only the queue notification is deferred
+    advanceTime(180);
+    player('a.mp3').end();
+    // The track stops synchronously; the queue hears about it in a microtask
+    expect(q.tracks[0].isPlaying).toBe(false);
+    await flush();
     expect(q.tracks[0].machineState).toBe('idle');
     expect(q.tracks[0].isPlaying).toBe(false);
   });
@@ -411,29 +438,43 @@ describe('Queue onTrackEnded resets finished track', () => {
   it('new track starts at currentTime 0 after track transition', async () => {
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
     q.play();
-
-    audioOf(q, 0).simulateEnded();
-    await Promise.resolve();
+    advanceTime(180);
+    player('a.mp3').end();
+    await flush();
 
     expect(q.currentTrackIndex).toBe(1);
-    expect(audioOf(q, 1).currentTime).toBe(0);
+    expect(q.currentTrack?.currentTime).toBe(0);
   });
 
-  it('finished track with WebAudio buffer resets all timing fields', async () => {
+  it('finished track that was seeked resets its position fields', async () => {
+    setFakeDuration('a.mp3', 300);
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    injectBuffer(q, 0, 300);
     q.play();
+    q.seek(250);
+    expect(internal(q)._tracks[0].seekTarget).toBe(250);
+    advanceTime(50);
+    player('a.mp3').end();
+    await flush();
 
-    const internal = q as unknown as InternalQueue;
-    // Track 0 is in webaudio state — end it via the source node's onended,
-    // not the HTML5 element's (HTML5_ENDED is not handled in webaudio state).
-    internal._tracks[0].sourceNode!.simulateEnded();
-    await Promise.resolve();
+    expect(q.currentTrackIndex).toBe(1);
+    expect(internal(q)._tracks[0].seekTarget).toBe(0);
+    expect(internal(q)._tracks[0].currentTime).toBe(0);
+  });
 
-    expect(internal._tracks[0]._waRefCtxTime).toBe(0);
-    expect(internal._tracks[0]._waRefTrackTime).toBe(0);
-    expect(internal._tracks[0].seekTarget).toBe(0);
+  it('finished HTML5_ONLY track rewinds its element', async () => {
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3'],
+      playbackMethod: 'HTML5_ONLY',
+    });
+    q.play();
+    audioOf(q, 0).currentTime = 120;
+    audioOf(q, 0).simulateEnded();
+    await flush();
+
+    expect(q.currentTrackIndex).toBe(1);
     expect(audioOf(q, 0).currentTime).toBe(0);
+    expect(audioOf(q, 1).currentTime).toBe(0);
+    expect(q.tracks[0].machineState).toBe('idle');
   });
 });
 
@@ -447,40 +488,33 @@ describe('Queue MediaSession pause guard', () => {
   // Queue.pause() called while already paused must be a safe no-op that does
   // not corrupt state. This is what the guard prevents Chrome from doing.
 
-  type InternalTrack = { audio: MockAudioElement };
-  type InternalQueue = { _tracks: InternalTrack[] };
-
   it('calling pause() while already paused does not corrupt state', () => {
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
     q.play();
     q.pause();
     expect(q.isPaused).toBe(true);
 
-    // Simulate Chrome firing MediaSession 'pause' a second time at end-of-track
     q.pause();
 
-    // Still paused — not broken
     expect(q.isPaused).toBe(true);
     expect(q.isPlaying).toBe(false);
   });
 
   it('TRACK_ENDED after a spurious pause still advances to next track when play() is called', async () => {
     // Sequence: playing → spurious pause (MediaSession) → track ends → play()
-    // Expected: next track starts, not the finished track
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    const internal = q as unknown as InternalQueue;
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3'],
+      playbackMethod: 'HTML5_ONLY',
+    });
 
     q.play();
-    // Spurious pause from MediaSession (Chrome fires this before onended)
     q.pause();
     expect(q.isPaused).toBe(true);
     expect(q.currentTrackIndex).toBe(0);
 
-    // Track 0 ends naturally
-    internal._tracks[0].audio.simulateEnded();
-    await Promise.resolve();
+    audioOf(q, 0).simulateEnded();
+    await flush();
 
-    // Queue should have advanced index to 1, stayed paused
     expect(q.currentTrackIndex).toBe(1);
     expect(q.isPaused).toBe(true);
 
@@ -488,24 +522,16 @@ describe('Queue MediaSession pause guard', () => {
     q.play();
     expect(q.isPlaying).toBe(true);
     expect(q.currentTrackIndex).toBe(1);
-    expect(internal._tracks[1].audio.play).toHaveBeenCalled();
+    expect(audioOf(q, 1).play).toHaveBeenCalled();
   });
 });
 
 describe('Queue media session position updates via onProgress', () => {
-  // The OS media session extrapolates position from the last setPositionState
-  // call. We avoid flushing position on play/pause state changes because any
-  // small mismatch between our position and the OS extrapolation causes a
-  // visible scrubber jump. Instead we rely solely on the throttled (200ms)
-  // position updates from the progress loop during playback, and let the OS
-  // freeze/resume its extrapolated position on pause/play.
-
   it('onProgress forwards to user callback during playback', () => {
     const spy = vi.fn();
     const q = new Queue({ tracks: ['a.mp3'], onProgress: spy });
     q.play();
-    // Manually fire onProgress like the progress loop would
-    const [a] = (q as unknown as { _tracks: never[] })._tracks;
+    const [a] = internal(q)._tracks;
     q.onProgress(a, { index: 0, currentTime: 10, duration: 120 } as TrackInfo);
     expect(spy).toHaveBeenCalledWith(expect.objectContaining({ currentTime: 10, duration: 120 }));
   });
@@ -514,8 +540,7 @@ describe('Queue media session position updates via onProgress', () => {
     const spy = vi.fn();
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], onProgress: spy });
     q.play();
-    // Report from track 1, but current track is 0 — should be ignored
-    const [, b] = (q as unknown as { _tracks: never[] })._tracks;
+    const [, b] = internal(q)._tracks;
     q.onProgress(b, { index: 1, currentTime: 5, duration: 60 } as TrackInfo);
     expect(spy).not.toHaveBeenCalled();
   });
@@ -526,93 +551,51 @@ describe('Queue gapless transition progress', () => {
   // onProgress was never called because startProgressLoop() wasn't invoked
   // in the gapless branch of onTrackEnded.
 
-  type InternalTrack = { audio: MockAudioElement; audioBuffer: AudioBuffer | null };
-  type InternalQueue = { _tracks: InternalTrack[]; _scheduledNextIndex: number | null };
-
   it('startProgressLoop() is called on the next track after a gapless transition', async () => {
-    // Track 0 plays via HTML5 (no injected buffer), track 1 has a pre-decoded
-    // buffer. When track 0's HTML5 audio ends and _scheduledNextIndex contains
-    // track 1, Queue.onTrackEnded must call startProgressLoop on track 1.
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
+    q.play();
+    expect(internal(q)._scheduledNextIndex).toBe(1);
 
-    // Only inject buffer for track 1 — track 0 stays on HTML5
-    injectBuffer(q, 1, 180);
-    q.play(); // track 0 plays via HTML5
+    const loopSpy = vi.spyOn(internal(q)._tracks[1], 'startProgressLoop');
 
-    const internal = q as unknown as InternalQueue;
-    // Mark track 1 as gapless-scheduled (simulates scheduleGaplessStart having run)
-    internal._scheduledNextIndex = 1;
+    advanceTime(180);
+    player('a.mp3').end();
+    await flush();
 
-    // Spy on track 1's startProgressLoop before the transition fires
-    const track1 = internal._tracks[1] as unknown as { startProgressLoop: () => void };
-    const loopSpy = vi.spyOn(track1, 'startProgressLoop');
-
-    // Track 0 ends via HTML5 — triggers the gapless branch in onTrackEnded
-    internal._tracks[0].audio.simulateEnded();
-    await Promise.resolve();
-
+    expect(q.currentTrackIndex).toBe(1);
     expect(loopSpy).toHaveBeenCalledOnce();
   });
 
   it('playbackType of gaplessly-started track is WEBAUDIO', () => {
-    // Bug: scheduleGaplessStart sent 'PLAY' (→ html5 state) not 'PLAY_WEBAUDIO'.
-    // After the fix, the track machine must be in webaudio state.
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    injectBuffer(q, 1, 180);
-
-    const internal = q as unknown as InternalQueue;
-    const track1 = internal._tracks[1] as unknown as {
-      scheduleGaplessStart: (when: number) => void;
-    };
-
-    track1.scheduleGaplessStart(0); // schedule to start at ctx time 0
-
+    q.play();
+    expect(internal(q)._scheduledNextIndex).toBe(1);
     expect(q.tracks[1].playbackType).toBe('WEBAUDIO');
+    expect(q.tracks[1].machineState).toBe('streaming');
   });
 });
 
 describe('Queue pause after gapless transition reports correct state', () => {
-  // Bug: after a gapless (WebAudio) transition, pausing the new track would
-  // fire reportProgress with stale getSnapshot() data (isPlaying: true),
-  // causing consumers to think the track was still playing.
-
-  type InternalTrack = {
-    audio: MockAudioElement;
-    audioBuffer: AudioBuffer | null;
-    scheduleGaplessStart: (when: number) => void;
-  };
-  type InternalQueue = { _tracks: InternalTrack[]; _scheduledNextIndex: number | null };
-
-  it('onProgress reports isPaused=true after pausing a gaplessly-started WebAudio track', async () => {
+  it('onProgress reports isPaused=true after pausing a gaplessly-started track', async () => {
     const progressSpy = vi.fn();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], onProgress: progressSpy });
-
-    // Track 1 gets a WebAudio buffer; track 0 stays HTML5
-    injectBuffer(q, 1, 180);
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3'],
+      onProgress: progressSpy,
+    });
     q.play();
+    expect(internal(q)._scheduledNextIndex).toBe(1);
 
-    const internal = q as unknown as InternalQueue;
-    // Actually schedule the gapless start on track 1 (puts it in webaudio state)
-    internal._tracks[1].scheduleGaplessStart(0);
-    internal._scheduledNextIndex = 1;
-
-    // Track 0 HTML5 ends → gapless transition to track 1
-    internal._tracks[0].audio.simulateEnded();
-    await Promise.resolve(); // let queueMicrotask(onTrackEnded) fire
+    advanceTime(180);
+    player('a.mp3').end();
+    await flush();
 
     expect(q.currentTrackIndex).toBe(1);
     expect(q.tracks[1].playbackType).toBe('WEBAUDIO');
 
-    // Clear any progress calls from the transition
     progressSpy.mockClear();
-
-    // Pause the gaplessly-started WebAudio track
     q.pause();
+    await flush();
 
-    // The reportProgress action fires during PAUSE — wait for microtask
-    await Promise.resolve();
-
-    // The final onProgress call must reflect paused state
     const lastCall = progressSpy.mock.calls[progressSpy.mock.calls.length - 1]?.[0];
     expect(lastCall).toBeDefined();
     expect(lastCall.isPaused).toBe(true);
@@ -623,218 +606,167 @@ describe('Queue pause after gapless transition reports correct state', () => {
 describe('Queue pause/resume after gapless transition', () => {
   // Regression: two tracks audible simultaneously after pause/resume.
   //
-  // Real-world sequence (Relisten, GD 6/3/76): track 9 (Scarlet Begonias)
-  // started via gapless scheduling at ctx=413.84. The user paused and
-  // resumed; on resume, _computeTrackEndTime still used track 9's stale
-  // scheduledStartContextTime (413.84 + 707.04 = 1120.88) instead of the
-  // re-anchored playback position, so track 10 (Dancin' in the Street) was
-  // scheduled to start at 1120.88 — a moment that, after the pause shifted
-  // playback later, fell mid-way through track 9. Both played at once.
-
-  type InternalTrack = {
-    audio: MockAudioElement;
-    audioBuffer: AudioBuffer | null;
-    scheduleGaplessStart: (when: number) => void;
-    scheduledStartContextTime: number | null;
-    currentTime: number;
-  };
-  type InternalQueue = { _tracks: InternalTrack[]; _scheduledNextIndex: number | null };
+  // Real-world sequence (Relisten, GD 6/3/76): track 9 started via gapless
+  // scheduling; the user paused and resumed; the next track was scheduled
+  // from track 9's stale scheduled start, not its resumed position, so it
+  // started mid-way through track 9. Both played at once.
 
   it('reschedules the next track from the resumed position, not the stale scheduled start', async () => {
+    setFakeDuration('b.mp3', 200);
+    setFakeDuration('c.mp3', 150);
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
-    injectBuffer(q, 1, 200);
-    injectBuffer(q, 2, 150);
-    q.play(); // track 0 plays via HTML5
+    q.play();
+    expect(playStarts('b.mp3')).toEqual([180]);
 
-    const internal = q as unknown as InternalQueue;
-    // Track 1 gapless-scheduled to start at ctx=0
-    internal._tracks[1].scheduleGaplessStart(0);
-    internal._scheduledNextIndex = 1;
-
-    // Track 0 ends → gapless takeover, track 1 becomes current
-    internal._tracks[0].audio.simulateEnded();
-    await Promise.resolve();
+    // Track 0 ends → gapless takeover, track 1 (started at ctx 180) is current
+    advanceTime(180);
+    player('a.mp3').end();
+    await flush();
     expect(q.currentTrackIndex).toBe(1);
 
-    advanceTime(50); // track 1 at position 50 (ctx 50)
+    advanceTime(50); // track 1 at 50 (ctx 230)
+    expect(q.currentTrack?.currentTime).toBe(50);
     q.pause();
-    advanceTime(30); // paused for 30s (ctx 80)
-    q.play(); // resume from 50 at ctx 80; PLAY action re-runs scheduleGapless
+    advanceTime(30); // paused for 30 s (ctx 260)
+    q.play(); // resume from 50 at ctx 260
 
-    // Track 2 must be scheduled at the resumed end time: 80 + (200 - 50) = 230.
-    // The stale scheduled-start math gave 0 + 200 = 200 — 30s before track 1
-    // actually ends, so tracks 1 and 2 would overlap for 30 seconds.
-    expect(internal._scheduledNextIndex).toBe(2);
-    const when = internal._tracks[2].scheduledStartContextTime;
+    // Track 2 must start where track 1 now ends: 260 + (200 - 50) = 410.
+    // The stale scheduled start would give 180 + 200 = 380: 30 s of overlap.
+    expect(internal(q)._scheduledNextIndex).toBe(2);
+    const when = internal(q)._tracks[2].scheduledStartContextTime;
     expect(when).not.toBeNull();
-    expect(when!).toBeCloseTo(230, 1);
+    expect(when!).toBeCloseTo(410, 3);
+    expect(playStarts('c.mp3').at(-1)).toBeCloseTo(410, 3);
   });
 
-  it('pause clears the scheduled start time on a gapless-started track', () => {
+  it('a gapless-started track has no scheduled start once current, nor after pause', async () => {
+    setFakeDuration('b.mp3', 200);
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    injectBuffer(q, 1, 200);
-    const internal = q as unknown as InternalQueue;
-    internal._tracks[1].scheduleGaplessStart(0);
-    expect(internal._tracks[1].scheduledStartContextTime).toBe(0);
+    q.play();
+    expect(internal(q)._tracks[1].scheduledStartContextTime).toBe(180);
+
+    advanceTime(180);
+    player('a.mp3').end();
+    await flush();
+    expect(q.currentTrackIndex).toBe(1);
+    expect(internal(q)._tracks[1].scheduledStartContextTime).toBeNull();
 
     advanceTime(10);
-    (internal._tracks[1] as unknown as { pause: () => void }).pause();
-    expect(internal._tracks[1].scheduledStartContextTime).toBeNull();
+    q.pause();
+    expect(internal(q)._tracks[1].scheduledStartContextTime).toBeNull();
+    expect(q.currentTrack?.currentTime).toBe(10);
   });
 });
 
 describe('Queue seek cancels stale gapless schedule', () => {
-  type InternalTrack = {
-    audioBuffer: AudioBuffer | null;
-    audio: MockAudioElement;
-    isBufferLoaded: boolean;
-    scheduledStartContextTime: number | null;
-    cancelGaplessStart: () => void;
-  };
-  type InternalQueue = { _tracks: InternalTrack[]; _scheduledNextIndex: number | null };
-
-  it('seek() cancels a scheduled gapless start on the next track', async () => {
-    mockFetchSuccess();
+  it('seek() cancels a scheduled gapless start on the next track and reschedules it', () => {
+    setFakeDuration('a.mp3', 300);
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    injectBuffer(q, 0, 300);
     q.play();
-    // Let fetch+decode settle so track 1 buffer is ready and gapless is scheduled
-    await new Promise((r) => setTimeout(r, 0));
 
-    const internal = q as unknown as InternalQueue;
-    // Verify track 1 was gapless-scheduled
-    expect(internal._scheduledNextIndex).toBe(1);
-    expect(internal._tracks[1].scheduledStartContextTime).not.toBeNull();
+    expect(internal(q)._scheduledNextIndex).toBe(1);
+    expect(internal(q)._tracks[1].scheduledStartContextTime).toBe(300);
 
-    // Seek current track — should cancel the stale schedule
     q.seek(295);
 
-    // The old schedule must be cleared and rescheduled
-    // (rescheduled because both buffers are still ready)
-    expect(internal._scheduledNextIndex).toBe(1);
-    // The new scheduled time should be based on the seek position
-    const newStart = internal._tracks[1].scheduledStartContextTime;
+    // Rescheduled (both tracks are still ready) at the new end: now + 5 s
+    expect(internal(q)._scheduledNextIndex).toBe(1);
+    const newStart = internal(q)._tracks[1].scheduledStartContextTime;
     expect(newStart).not.toBeNull();
-    // remaining = 300 - 295 = 5s, so newStart ≈ ctxNow + 5
-    expect(newStart!).toBeLessThan(10);
+    expect(newStart!).toBeCloseTo(5, 3);
   });
 
-  it('seek() reschedules gapless on the next track with updated timing', async () => {
-    mockFetchSuccess();
+  it('seek() reschedules gapless on the next track with updated timing', () => {
+    setFakeDuration('a.mp3', 300);
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    injectBuffer(q, 0, 300);
     q.play();
-    await new Promise((r) => setTimeout(r, 0));
 
-    const internal = q as unknown as InternalQueue;
-    const oldStart = internal._tracks[1].scheduledStartContextTime;
+    const oldStart = internal(q)._tracks[1].scheduledStartContextTime;
     expect(oldStart).not.toBeNull();
 
-    // Seek close to end (simulate "skip to end -5s")
     q.seek(295);
 
-    // Should have rescheduled with a much sooner start time
-    const newStart = internal._tracks[1].scheduledStartContextTime;
+    const newStart = internal(q)._tracks[1].scheduledStartContextTime;
     expect(newStart).not.toBeNull();
     expect(newStart!).toBeLessThan(oldStart!);
   });
 
-  it('cancelGaplessStart resets the next track to idle', async () => {
-    mockFetchSuccess();
+  it('seek() cancels the old start on the next track before scheduling the new one', async () => {
+    setFakeDuration('a.mp3', 300);
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    injectBuffer(q, 0, 300);
     q.play();
-    await new Promise((r) => setTimeout(r, 0));
+    expect(q.tracks[1].machineState).toBe('streaming');
 
-    const internal = q as unknown as InternalQueue;
-    // Track 1 should be in webaudio (gapless-scheduled)
-    expect(q.tracks[1].machineState).toBe('webaudio');
-
-    // After seek, track 1 gets cancelled then rescheduled.
-    // But first verify the cancel path works by checking the track went
-    // through idle before being rescheduled. We can verify by checking
-    // that the track is back in webaudio with a new schedule time.
-    const oldStart = internal._tracks[1].scheduledStartContextTime;
     q.seek(295);
-    const newStart = internal._tracks[1].scheduledStartContextTime;
-    expect(newStart).not.toBeNull();
-    expect(newStart).not.toBe(oldStart);
-    expect(q.tracks[1].machineState).toBe('webaudio');
+    await flush();
+
+    const ops = player('b.mp3').calls.map((c) => c.op);
+    // play at 300, pause (cancel), play at 5
+    expect(ops.slice(ops.indexOf('play'))).toEqual(['play', 'pause', 'play']);
+    expect(playStarts('b.mp3')).toEqual([300, 5]);
+    expect(q.tracks[1].machineState).toBe('streaming');
   });
 
   it('seek() with no scheduled gapless is a safe no-op', () => {
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
+    // preloadNumTracks 0: the next track is never ready, so nothing is scheduled
+    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], preloadNumTracks: 0 });
     q.play();
 
-    // Track 0 has no buffer, so no gapless was scheduled
-    const internal = q as unknown as InternalQueue;
-    expect(internal._scheduledNextIndex).toBeNull();
-
-    // Should not throw
+    expect(internal(q)._scheduledNextIndex).toBeNull();
     expect(() => q.seek(10)).not.toThrow();
+    expect(internal(q)._scheduledNextIndex).toBeNull();
+    expect(q.currentTrack?.currentTime).toBe(10);
   });
 
   it('seek() on last track with no next track is a safe no-op', () => {
+    setFakeDuration('a.mp3', 300);
     const q = new Queue({ tracks: ['a.mp3'] });
-    injectBuffer(q, 0, 300);
     q.play();
 
     expect(() => q.seek(200)).not.toThrow();
+    expect(q.currentTrack?.currentTime).toBe(200);
   });
 });
 
 describe('Queue pause cancels stale gapless schedule', () => {
-  type InternalTrack = {
-    audioBuffer: AudioBuffer | null;
-    audio: MockAudioElement;
-    isBufferLoaded: boolean;
-    scheduledStartContextTime: number | null;
-    cancelGaplessStart: () => void;
-  };
-  type InternalQueue = { _tracks: InternalTrack[]; _scheduledNextIndex: number | null };
-
-  it('pause() cancels the scheduled gapless start on the next track', async () => {
-    mockFetchSuccess();
+  it('pause() cancels the scheduled gapless start on the next track', () => {
+    setFakeDuration('a.mp3', 300);
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    injectBuffer(q, 0, 300);
     q.play();
-    await new Promise((r) => setTimeout(r, 0));
 
-    const internal = q as unknown as InternalQueue;
-    expect(internal._scheduledNextIndex).toBe(1);
-    expect(internal._tracks[1].scheduledStartContextTime).not.toBeNull();
+    expect(internal(q)._scheduledNextIndex).toBe(1);
+    expect(internal(q)._tracks[1].scheduledStartContextTime).not.toBeNull();
 
     q.pause();
 
-    expect(internal._scheduledNextIndex).not.toBe(1);
-    expect(internal._tracks[1].scheduledStartContextTime).toBeNull();
+    expect(internal(q)._scheduledNextIndex).toBeNull();
+    expect(internal(q)._tracks[1].scheduledStartContextTime).toBeNull();
+    expect(internal(q)._tracks[1].isPlaying).toBe(false);
   });
 
-  it('pause() then play() reschedules gapless for the next track', async () => {
-    mockFetchSuccess();
+  it('pause() then play() reschedules gapless for the next track', () => {
+    setFakeDuration('a.mp3', 300);
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    injectBuffer(q, 0, 300);
     q.play();
-    await new Promise((r) => setTimeout(r, 0));
 
-    const internal = q as unknown as InternalQueue;
-    expect(internal._scheduledNextIndex).toBe(1);
+    expect(internal(q)._scheduledNextIndex).toBe(1);
+    advanceTime(10);
     q.pause();
-    expect(internal._scheduledNextIndex).not.toBe(1);
-    expect(internal._tracks[1].scheduledStartContextTime).toBeNull();
+    expect(internal(q)._scheduledNextIndex).toBeNull();
+    expect(internal(q)._tracks[1].scheduledStartContextTime).toBeNull();
 
-    // play() must reschedule gapless with a fresh timing
+    advanceTime(20); // ctx 30, track 0 still at 10
     q.play();
-    expect(internal._scheduledNextIndex).toBe(1);
-    expect(internal._tracks[1].scheduledStartContextTime).not.toBeNull();
+    expect(internal(q)._scheduledNextIndex).toBe(1);
+    // 290 s left from ctx 30
+    expect(internal(q)._tracks[1].scheduledStartContextTime).toBeCloseTo(320, 3);
   });
 
   it('pause() with no scheduled gapless is a safe no-op', () => {
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
+    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], preloadNumTracks: 0 });
     q.play();
 
-    const internal = q as unknown as InternalQueue;
-    expect(internal._scheduledNextIndex).toBeNull();
+    expect(internal(q)._scheduledNextIndex).toBeNull();
 
     expect(() => q.pause()).not.toThrow();
     expect(q.isPaused).toBe(true);
@@ -842,122 +774,102 @@ describe('Queue pause cancels stale gapless schedule', () => {
 });
 
 describe('Queue next/previous/gotoTrack cancel stale gapless schedule', () => {
-  type InternalTrack = {
-    audioBuffer: AudioBuffer | null;
-    audio: MockAudioElement;
-    isBufferLoaded: boolean;
-    scheduledStartContextTime: number | null;
-    cancelGaplessStart: () => void;
-  };
-  type InternalQueue = { _tracks: InternalTrack[]; _scheduledNextIndex: number | null };
-
-  it('next() cancels all scheduled gapless starts', async () => {
-    mockFetchSuccess();
+  it('next() cancels all scheduled gapless starts', () => {
+    setFakeDuration('a.mp3', 300);
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
-    injectBuffer(q, 0, 300);
     q.play();
-    await new Promise((r) => setTimeout(r, 0));
 
-    const internal = q as unknown as InternalQueue;
-    expect(internal._scheduledNextIndex).toBe(1);
+    expect(internal(q)._scheduledNextIndex).toBe(1);
 
     q.next();
 
-    // All old schedules should be cleared
-    // (track 1 is now current, track 2 may or may not be scheduled yet)
-    expect(internal._scheduledNextIndex).not.toBe(1);
+    expect(internal(q)._scheduledNextIndex).not.toBe(1);
+    expect(internal(q)._tracks[1].scheduledStartContextTime).toBeNull();
   });
 
-  it('next() resets the previously-scheduled track machine state', async () => {
-    mockFetchSuccess();
+  it('next() plays the previously-scheduled track now, not at its scheduled time', () => {
+    setFakeDuration('a.mp3', 300);
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
-    injectBuffer(q, 0, 300);
     q.play();
-    await new Promise((r) => setTimeout(r, 0));
 
-    // Track 1 was gapless-scheduled (in webaudio state)
-    expect(q.tracks[1].machineState).toBe('webaudio');
+    expect(q.tracks[1].machineState).toBe('streaming');
 
     q.next();
 
-    // Track 1 is now the current track — it gets activated fresh
     expect(q.currentTrackIndex).toBe(1);
     expect(q.isPlaying).toBe(true);
+    expect(q.tracks[1].isPlaying).toBe(true);
+    // Scheduled at 300, then started now
+    expect(playStarts('b.mp3')).toEqual([300, null]);
+    expect(q.tracks[0].machineState).toBe('idle');
   });
 
-  it('previous() cancels all scheduled gapless starts', async () => {
-    mockFetchSuccess();
+  it('previous() cancels all scheduled gapless starts', () => {
+    setFakeDuration('a.mp3', 300);
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
-    injectBuffer(q, 0, 300);
     q.play();
-    await new Promise((r) => setTimeout(r, 0));
 
-    const internal = q as unknown as InternalQueue;
-    expect(internal._scheduledNextIndex).toBe(1);
+    expect(internal(q)._scheduledNextIndex).toBe(1);
 
-    // Seek to 0 so previous() doesn't just restart the track (threshold is 8s)
+    // At 0 s, previous() on the first track restarts it
     q.previous();
 
-    expect(internal._scheduledNextIndex).not.toBe(1);
+    expect(internal(q)._scheduledNextIndex).not.toBe(1);
+    expect(internal(q)._tracks[1].scheduledStartContextTime).toBeNull();
   });
 
-  it('gotoTrack() cancels all scheduled gapless starts', async () => {
-    mockFetchSuccess();
+  it('gotoTrack() cancels all scheduled gapless starts', () => {
+    setFakeDuration('a.mp3', 300);
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
-    injectBuffer(q, 0, 300);
     q.play();
-    await new Promise((r) => setTimeout(r, 0));
 
-    const internal = q as unknown as InternalQueue;
-    expect(internal._scheduledNextIndex).toBe(1);
+    expect(internal(q)._scheduledNextIndex).toBe(1);
 
     q.gotoTrack(2, true);
 
-    expect(internal._scheduledNextIndex).not.toBe(1);
+    expect(internal(q)._scheduledNextIndex).not.toBe(1);
     expect(q.currentTrackIndex).toBe(2);
   });
 
-  it('gotoTrack() resets the previously-scheduled track to idle', async () => {
-    mockFetchSuccess();
+  it('gotoTrack() resets the previously-scheduled track to idle and unloads it', () => {
+    setFakeDuration('a.mp3', 300);
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
-    injectBuffer(q, 0, 300);
     q.play();
-    await new Promise((r) => setTimeout(r, 0));
 
-    // Track 1 was gapless-scheduled
-    expect(q.tracks[1].machineState).toBe('webaudio');
+    expect(q.tracks[1].machineState).toBe('streaming');
     expect(q.tracks[1].webAudioLoadingState).toBe('LOADED');
 
     q.gotoTrack(2, true);
 
-    // Track 1 should be back to idle (cancelled). It's behind the current
-    // track now, outside the preload window, so its buffer is released too.
+    // Behind the current track now, outside the preload window: released too.
     expect(q.tracks[1].machineState).toBe('idle');
     expect(q.tracks[1].webAudioLoadingState).toBe('NONE');
+    expect(player('b.mp3').destroyed).toBe(true);
   });
 
-  it('gotoTrack(_, false) cancels gapless without playing', async () => {
-    mockFetchSuccess();
+  it('gotoTrack(_, false) cancels gapless without playing', () => {
+    setFakeDuration('a.mp3', 300);
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
-    injectBuffer(q, 0, 300);
     q.play();
-    await new Promise((r) => setTimeout(r, 0));
 
-    const internal = q as unknown as InternalQueue;
-    expect(internal._scheduledNextIndex).toBe(1);
+    expect(internal(q)._scheduledNextIndex).toBe(1);
 
     q.gotoTrack(2, false);
 
-    expect(internal._scheduledNextIndex).not.toBe(1);
+    expect(internal(q)._scheduledNextIndex).not.toBe(1);
     expect(q.currentTrackIndex).toBe(2);
+    expect(q.isPlaying).toBe(false);
+    expect(q.tracks.every((t) => !t.isPlaying)).toBe(true);
   });
 
   it('next() with no scheduled gapless is a safe no-op', () => {
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3', 'c.mp3'],
+      preloadNumTracks: 0,
+    });
     q.play();
 
-    const internal = q as unknown as InternalQueue;
-    expect(internal._scheduledNextIndex).toBeNull();
+    expect(internal(q)._scheduledNextIndex).toBeNull();
 
     expect(() => q.next()).not.toThrow();
     expect(q.currentTrackIndex).toBe(1);
@@ -968,268 +880,187 @@ describe('Queue next/previous/gotoTrack cancel stale gapless schedule', () => {
     q.play();
 
     expect(() => q.gotoTrack(0, true)).not.toThrow();
+    expect(q.isPlaying).toBe(true);
   });
 });
 
-describe('Queue HTML5 fallback and background loading', () => {
-  type InternalTrack = {
-    audioBuffer: AudioBuffer | null;
-    audio: MockAudioElement;
-    isBufferLoaded: boolean;
-    machineState: string;
-    webAudioLoadingState: string;
-  };
-  type InternalQueue = { _tracks: InternalTrack[] };
-
-  it('activate() resets a track in loading state to idle', () => {
+describe('Queue track states', () => {
+  it('a preloaded (ready) track plays when gone to', () => {
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    // Inject buffer into track 0 so preload is not deferred (Web Audio path)
-    injectBuffer(q, 0, 180);
-    // Play track 0, which preloads track 1 into loading state
-    q.play();
-    // Track 1 should be in loading state from preload
-    expect(q.tracks[1].machineState).toBe('loading');
-    // Now goto track 1 — activate() should reset it from loading to idle before playing
+    q.gotoTrack(0); // paused: preloads track 1
+    expect(q.tracks[1].machineState).toBe('streaming:ready');
+
     q.gotoTrack(1, true);
-    // Track 1 should be playing (html5 or webaudio), not stuck in loading
-    expect(q.tracks[1].machineState).not.toBe('loading');
+    expect(q.tracks[1].machineState).toBe('streaming');
+    expect(q.tracks[1].isPlaying).toBe(true);
     expect(q.isPlaying).toBe(true);
   });
 
-  it('deactivate() from html5 puts track in idle (not loading)', () => {
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
+  it('deactivate() from html5 puts track in idle (HTML5_ONLY)', () => {
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3'],
+      playbackMethod: 'HTML5_ONLY',
+    });
     q.play();
     expect(q.tracks[0].machineState).toBe('html5');
-    // Deactivate track 0 by advancing to track 1
     q.next();
     expect(q.tracks[0].machineState).toBe('idle');
+    expect(q.tracks[1].machineState).toBe('html5');
   });
 
-  it('next() to unloaded track plays HTML5, buffer loads in background, re-activation uses Web Audio', async () => {
-    mockFetchSuccess();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
-    injectBuffer(q, 0, 180);
+  it('deactivate() from streaming puts track in idle', () => {
+    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
     q.play();
-    // Skip to track 1 before its buffer is ready — should fall back to HTML5
+    expect(q.tracks[0].machineState).toBe('streaming');
     q.next();
-    expect(q.currentTrackIndex).toBe(1);
-    expect(q.isPlaying).toBe(true);
-    // Let the buffer decode complete
-    await new Promise((r) => setTimeout(r, 0));
-    // Track 1's buffer should now be loaded
-    const internal = q as unknown as InternalQueue;
-    expect(internal._tracks[1].isBufferLoaded).toBe(true);
-    expect(q.tracks[1].webAudioLoadingState).toBe('LOADED');
+    expect(q.tracks[0].machineState).toBe('idle');
   });
 });
 
 describe('Queue preloading', () => {
-  type InternalTrack = {
-    audioBuffer: AudioBuffer | null;
-    audio: HTMLAudioElement;
-    isBufferLoaded: boolean;
-  };
-  type InternalQueue = { _tracks: InternalTrack[]; _scheduledNextIndex: number | null };
-
-  it('defers preloading next track when playing via HTML5', () => {
-    mockFetchSuccess();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    q.play();
-    const tracks = (q as unknown as InternalQueue)._tracks;
-    expect(tracks[1].isBufferLoaded).toBe(false);
-  });
-
-  it('fetches the current track on play() so it can crossover to Web Audio mid-stream', () => {
-    // Mid-stream HTML5→WebAudio crossover requires the current track's buffer
-    // to actually decode. So in HYBRID mode, play() kicks off START_FETCH for
-    // the current track in addition to playing it via HTML5.
+  it('does not start the current track over HTTP in HTML5_ONLY mode', () => {
+    // HTML5_ONLY plays on the element: nothing is fetched or streamed.
     const fetchSpy = mockFetchSuccess();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3'],
+      playbackMethod: 'HTML5_ONLY',
+    });
     q.play();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const urls = (fetchSpy.mock.calls as any[][]).map((c) => String(c[0]));
-    expect(urls.some((u: string) => u.includes('a.mp3'))).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(playersFor('a.mp3')).toHaveLength(0);
+    expect(playersFor('b.mp3')).toHaveLength(0);
   });
 
-  it('does not fetch the current track in HTML5_ONLY mode', () => {
-    // Sanity check the inverse: when the user has explicitly opted into
-    // HTML5-only, we must NOT fetch buffers for the current track.
-    const fetchSpy = mockFetchSuccess();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], playbackMethod: 'HTML5_ONLY' });
-    q.play();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const urls = (fetchSpy.mock.calls as any[][]).map((c) => String(c[0]));
-    expect(urls.every((u: string) => !u.includes('a.mp3'))).toBe(true);
-  });
-
-  it('next track buffer is loading or loaded after play() with Web Audio track', async () => {
-    mockFetchSuccess();
+  it('next track is loaded after play()', () => {
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    injectBuffer(q, 0, 180);
     q.play();
-    // BUFFER_LOADING is sent synchronously inside _startLoad, so no await needed
-    expect(['LOADING', 'LOADED']).toContain(q.tracks[1].webAudioLoadingState);
-  });
-
-  it('next track buffer is loaded after decode completes', async () => {
-    mockFetchSuccess();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    injectBuffer(q, 0, 180);
-    q.play();
-    await new Promise((r) => setTimeout(r, 0));
-    const t1 = (q as unknown as InternalQueue)._tracks[1];
     expect(q.tracks[1].webAudioLoadingState).toBe('LOADED');
-    expect(t1.isBufferLoaded).toBe(true);
+    expect(internal(q)._tracks[1].isBufferLoaded).toBe(true);
   });
 
-  it('preload marks ERROR state when fetch fails, track stays playable', async () => {
-    mockFetchFailure();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    injectBuffer(q, 0, 180);
+  it('a next track that fails to prepare falls back to HTML5 and reports the error', () => {
+    onPlayerFor('b.mp3', (p) => (p.failNextPrepare = new Error('download failed')));
+    const onError = vi.fn();
+    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], onError });
     q.play();
-    await new Promise((r) => setTimeout(r, 0));
-    expect(q.tracks[1].webAudioLoadingState).toBe('ERROR');
+
+    expect(onError).toHaveBeenCalledOnce();
+    expect(q.tracks[1].playbackType).toBe('HTML5');
+    expect(internal(q)._tracks[1].isBufferLoaded).toBe(false);
+    // Nothing can be scheduled against an element
+    expect(internal(q)._scheduledNextIndex).toBeNull();
   });
 
-  it('track 1 plays via HTML5 after BUFFER_ERROR fallback when track 0 ends', async () => {
-    mockFetchFailure();
+  it('track 1 plays via HTML5 after its streaming failed, when track 0 ends', async () => {
+    onPlayerFor('b.mp3', (p) => (p.failNextPrepare = new Error('download failed')));
     const onStartNewTrack = vi.fn();
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], onStartNewTrack });
     q.play();
-    await new Promise((r) => setTimeout(r, 0));
-    const tracks = (q as unknown as InternalQueue)._tracks;
-    tracks[0].audio.onended?.(new Event('ended'));
-    await Promise.resolve();
+    onStartNewTrack.mockClear();
+
+    advanceTime(180);
+    player('a.mp3').end();
+    await flush();
+
     expect(onStartNewTrack).toHaveBeenCalledOnce();
     expect(q.currentTrackIndex).toBe(1);
+    expect(q.isPlaying).toBe(true);
+    expect(audioOf(q, 1).play).toHaveBeenCalled();
   });
 
-  it('gapless scheduling fires when both buffers are ready', async () => {
-    mockFetchSuccess();
+  it('gapless scheduling fires when both tracks are ready', () => {
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    injectBuffer(q, 0, 180);
     q.play();
-    await new Promise((r) => setTimeout(r, 0));
-    const tracks = (q as unknown as InternalQueue)._tracks;
-    expect(tracks[0].isBufferLoaded).toBe(true);
-    expect(tracks[1].isBufferLoaded).toBe(true);
-    expect((q as unknown as InternalQueue)._scheduledNextIndex).toBe(1);
+    expect(internal(q)._tracks[0].isBufferLoaded).toBe(true);
+    expect(internal(q)._tracks[1].isBufferLoaded).toBe(true);
+    expect(internal(q)._scheduledNextIndex).toBe(1);
+    expect(playStarts('b.mp3')).toEqual([180]);
   });
 
-  it('preloads at most PRELOAD_AHEAD (2) tracks beyond current once past the speculative-load threshold', async () => {
-    mockFetchSuccess();
+  it('preloads at most preloadNumTracks (2) beyond current once past the speculative-load threshold', async () => {
     const q = new Queue({
       tracks: ['a.mp3', 'b.mp3', 'c.mp3', 'd.mp3', 'e.mp3'],
       preloadNumTracks: 2,
     });
-    injectBuffer(q, 0, 180);
     q.play();
-    // Advance ctx time past the 15s threshold so further-ahead tracks (i > fromIndex+1)
-    // are no longer deferred. Track 0 plays via Web Audio (injected buffer), so its
-    // currentTime is driven by ctx.currentTime.
-    advanceTime(20);
-    // Let all fetch+decode promises settle
-    for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
-    const tracks = (q as unknown as InternalQueue)._tracks;
-    // Track 1: preloaded (1 ahead, immediate next — never deferred)
+    const tracks = internal(q)._tracks;
+    // Below the threshold only the immediate next track loads
     expect(tracks[1].isBufferLoaded).toBe(true);
-    // Track 2: preloaded (2 ahead, after threshold)
-    expect(tracks[2].isBufferLoaded).toBe(true);
-    // Track 3: NOT preloaded (beyond PRELOAD_AHEAD)
+    expect(tracks[2].isBufferLoaded).toBe(false);
+
+    advanceTime(20); // past min(180 * 0.2, 15)
+    await vi.waitFor(() => expect(tracks[2].isBufferLoaded).toBe(true));
+    expect(tracks[1].isBufferLoaded).toBe(true);
     expect(tracks[3].isBufferLoaded).toBe(false);
-    // Track 4: NOT preloaded
     expect(tracks[4].isBufferLoaded).toBe(false);
+    expect(playersFor('d.mp3')).toHaveLength(0);
   });
 
   it('preloads next tracks after advancing via next()', async () => {
-    mockFetchSuccess();
     const q = new Queue({
       tracks: ['a.mp3', 'b.mp3', 'c.mp3', 'd.mp3', 'e.mp3'],
       preloadNumTracks: 2,
     });
-    injectBuffer(q, 0, 180);
     q.play();
+    const tracks = internal(q)._tracks;
     advanceTime(20);
-    for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
-    const tracks = (q as unknown as InternalQueue)._tracks;
-    // Advance to track 1
+    await vi.waitFor(() => expect(tracks[2].isBufferLoaded).toBe(true));
+
     q.next();
     advanceTime(20);
-    for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
-    // Track 3 should now be preloaded (2 ahead of track 1)
-    expect(tracks[3].isBufferLoaded).toBe(true);
-    // Track 4 should still NOT be preloaded (beyond 2 ahead)
+    await vi.waitFor(() => expect(tracks[3].isBufferLoaded).toBe(true));
+    expect(tracks[2].isBufferLoaded).toBe(true);
     expect(tracks[4].isBufferLoaded).toBe(false);
   });
 
-  it('previous() triggers preloading of tracks ahead of new position', async () => {
-    mockFetchSuccess();
+  it('going back triggers preloading of tracks ahead of the new position', async () => {
     const q = new Queue({
       tracks: ['a.mp3', 'b.mp3', 'c.mp3', 'd.mp3', 'e.mp3'],
       preloadNumTracks: 2,
     });
-    // Play and advance to track 3 (inject buffer so preload is not deferred)
-    injectBuffer(q, 0, 180);
     q.play();
     q.gotoTrack(3, true);
-    await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 0));
-    const tracks = (q as unknown as InternalQueue)._tracks;
-    // Go back to track 1
+    const tracks = internal(q)._tracks;
     q.gotoTrack(1, true);
-    await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 0));
-    // Tracks 2 and 3 (ahead of track 1) should be preloaded
+    // The immediate next loads at once…
     expect(tracks[2].isBufferLoaded).toBe(true);
-    expect(tracks[3].isBufferLoaded).toBe(true);
+    // …the one after once track 1 is past the speculative-load threshold
+    advanceTime(20);
+    await vi.waitFor(() => expect(tracks[3].isBufferLoaded).toBe(true));
+    expect(tracks[4].isBufferLoaded).toBe(false);
   });
 
-  it('previous() from paused state triggers preloading', async () => {
-    mockFetchSuccess();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3', 'd.mp3', 'e.mp3'] });
-    injectBuffer(q, 0, 180);
+  it('previous() from paused state triggers preloading', () => {
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3', 'c.mp3', 'd.mp3', 'e.mp3'],
+    });
     q.play();
-    // Wait for preload chain to complete (track 1, then track 2)
-    await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 0));
     q.gotoTrack(3, true);
     q.pause();
-    // Go back via previous() while paused — track 2 has buffer, plays WebAudio
-    q.previous();
-    await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 0));
-    const tracks = (q as unknown as InternalQueue)._tracks;
-    // Track 3 (1 ahead of track 2) should be preloaded
+    const tracks = internal(q)._tracks;
+    q.previous(); // → track 2
+    expect(q.currentTrackIndex).toBe(2);
     expect(tracks[3].isBufferLoaded).toBe(true);
   });
 
-  it('gotoTrack() without playImmediately triggers preloading', async () => {
-    mockFetchSuccess();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3', 'd.mp3', 'e.mp3'] });
-    // Goto track 2 without auto-play (from idle state)
+  it('gotoTrack() without playImmediately triggers preloading', () => {
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3', 'c.mp3', 'd.mp3', 'e.mp3'],
+    });
     q.gotoTrack(2);
-    await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 0));
-    const tracks = (q as unknown as InternalQueue)._tracks;
-    // Track 3 (1 ahead of track 2) should be preloaded
+    const tracks = internal(q)._tracks;
     expect(tracks[3].isBufferLoaded).toBe(true);
+    expect(tracks[4].isBufferLoaded).toBe(false);
   });
 
-  it('next() on preloaded track transitions to playing state', async () => {
-    mockFetchSuccess();
+  it('next() on preloaded track transitions to playing state', () => {
     const onStartNewTrack = vi.fn();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'], onStartNewTrack });
-    injectBuffer(q, 0, 180);
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3', 'c.mp3'],
+      onStartNewTrack,
+    });
     q.play();
-    await new Promise((r) => setTimeout(r, 0));
-    // Track 1 should be preloaded (track 0 is Web Audio, so preload is immediate)
-    const tracks = (q as unknown as InternalQueue)._tracks;
-    expect(tracks[1].isBufferLoaded).toBe(true);
-    // Advance — should not freeze
+    expect(internal(q)._tracks[1].isBufferLoaded).toBe(true);
     q.next();
     expect(q.currentTrackIndex).toBe(1);
     expect(q.isPlaying).toBe(true);
@@ -1238,63 +1069,29 @@ describe('Queue preloading', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Deferred preloading — HTML5 playback delays preloading until 15s in
+// Deferred preloading — the next track waits until the current one is audible
 // ---------------------------------------------------------------------------
 describe('Queue deferred preloading', () => {
-  type InternalTrack = {
-    audioBuffer: AudioBuffer | null;
-    audio: MockAudioElement;
-    isBufferLoaded: boolean;
-    playbackType: string;
-    isPlaying: boolean;
-    currentTime: number;
-  };
-  type InternalQueue = { _tracks: InternalTrack[] };
-
-  it('does not preload next track synchronously at play() — deferred while current is HTML5', () => {
-    // Synchronously after q.play(), track 0 has only just entered html5 state.
-    // _preloadAhead's HTML5+below-threshold guard defers next-track preload.
-    // (Once track 0's own fetch completes and BUFFER_READY triggers crossover,
-    // preloadAhead is re-run and the next track loads — covered by the
-    // "preloads next track once the current track has crossed over" test.)
-    mockFetchSuccess();
+  it('does not preload the next track until the current one has started (settled)', async () => {
+    onPlayerFor('a.mp3', (p) => (p.holdSettle = true));
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
     q.play();
-    const tracks = (q as unknown as InternalQueue)._tracks;
+    const tracks = internal(q)._tracks;
     expect(tracks[1].isBufferLoaded).toBe(false);
-  });
+    expect(playersFor('b.mp3')).toHaveLength(0);
 
-  it('preloads next track once the current track has crossed over to Web Audio', async () => {
-    // After mid-stream crossover, the current track's decode also triggers
-    // onTrackBufferReady → TRACK_LOADED → _preloadAhead, and at that point
-    // the HTML5 deferral guard no longer applies (track is now WebAudio).
-    mockFetchSuccess();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
-    q.play();
-    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
-    const tracks = (q as unknown as InternalQueue)._tracks;
-    expect(tracks[0].playbackType).toBe('WEBAUDIO');
+    player('a.mp3').settle();
+    await flush();
     expect(tracks[1].isBufferLoaded).toBe(true);
+    // And once ready, its gapless start is scheduled
+    expect(internal(q)._scheduledNextIndex).toBe(1);
+    expect(playStarts('b.mp3')).toEqual([180]);
   });
 
-  it('preloads immediately when current track is Web Audio (buffer already loaded)', async () => {
-    mockFetchSuccess();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
-    injectBuffer(q, 0, 180);
-    q.play();
-    await new Promise((r) => setTimeout(r, 0));
-    const tracks = (q as unknown as InternalQueue)._tracks;
-    expect(tracks[1].isBufferLoaded).toBe(true);
-  });
-
-  it('preloads immediately from paused/idle state (not playing HTML5)', async () => {
-    mockFetchSuccess();
+  it('preloads immediately from paused/idle state', () => {
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
     q.gotoTrack(0);
-    await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 0));
-    const tracks = (q as unknown as InternalQueue)._tracks;
-    expect(tracks[1].isBufferLoaded).toBe(true);
+    expect(internal(q)._tracks[1].isBufferLoaded).toBe(true);
   });
 });
 
@@ -1302,92 +1099,62 @@ describe('Queue deferred preloading', () => {
 // Preload without prior AudioContext initialisation
 //
 // Regression: preload() used to silently no-op when the AudioContext had never
-// been created (e.g. play() was never called). The fix calls
-// resumeAudioContext() inside preload() to lazily initialise the context.
+// been created (e.g. play() was never called). Preloading creates it lazily.
 // ---------------------------------------------------------------------------
 describe('Queue preloading without prior AudioContext', () => {
-  type InternalTrack = { audioBuffer: AudioBuffer | null; isBufferLoaded: boolean };
-  type InternalQueue = { _tracks: InternalTrack[] };
-
-  it('preload via gotoTrack() fetches buffers even when AudioContext was never created', async () => {
-    // Simulate the real initial state: AudioContext has never been created
+  it('preload via gotoTrack() loads tracks even when AudioContext was never created', () => {
     _resetAudioContext();
-    // Provide the constructor so resumeAudioContext() can create one
     vi.stubGlobal('AudioContext', MockAudioContext);
 
-    const fetchSpy = mockFetchSuccess();
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
-
-    // gotoTrack without playing — triggers preload on nearby tracks
     q.gotoTrack(0);
-    await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 0));
 
-    const tracks = (q as unknown as InternalQueue)._tracks;
-    // Next track should have been fetched+decoded despite no prior play()
-    expect(tracks[1].isBufferLoaded).toBe(true);
-    expect(fetchSpy).toHaveBeenCalled();
+    expect(internal(q)._tracks[1].isBufferLoaded).toBe(true);
+    expect(playersFor('b.mp3')).toHaveLength(1);
   });
 
-  it('preload sends START_FETCH when AudioContext is lazily created', async () => {
+  it('track.preload() creates the AudioContext lazily and loads', () => {
     _resetAudioContext();
     vi.stubGlobal('AudioContext', MockAudioContext);
 
-    const fetchSpy = mockFetchSuccess();
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    const tracks = (q as unknown as InternalQueue)._tracks;
+    const tracks = internal(q)._tracks;
+    tracks[1].preload();
 
-    // Directly call preload on track 1 (simulating what Queue._preloadAhead does)
-    (tracks[1] as unknown as { preload(): void }).preload();
-    await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 0));
-
-    // Fetch should have been triggered for track 1
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const urls = (fetchSpy.mock.calls as any[][]).map((c) => String(c[0]));
-    expect(urls.some((u: string) => u.includes('b.mp3'))).toBe(true);
+    expect(playersFor('b.mp3')).toHaveLength(1);
     expect(tracks[1].isBufferLoaded).toBe(true);
   });
 
-  it('preload is a no-op when AudioContext is unavailable (no browser API)', async () => {
+  it('preload is a no-op when AudioContext is unavailable (no browser API)', () => {
     _resetAudioContext();
-    // Do NOT stub window.AudioContext — simulates an environment without Web Audio
     delete (window as unknown as Record<string, unknown>).AudioContext;
     delete (window as unknown as Record<string, unknown>).webkitAudioContext;
 
-    const fetchSpy = mockFetchSuccess();
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    const tracks = (q as unknown as InternalQueue)._tracks;
+    const tracks = internal(q)._tracks;
+    tracks[1].preload();
 
-    (tracks[1] as unknown as { preload(): void }).preload();
-    await new Promise((r) => setTimeout(r, 0));
-
-    // No fetch for audio buffer — Web Audio is not available
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const urls = (fetchSpy.mock.calls as any[][]).map((c) => String(c[0]));
-    expect(urls.every((u: string) => !u.includes('b.mp3'))).toBe(true);
+    expect(playersFor('b.mp3')).toHaveLength(0);
     expect(tracks[1].isBufferLoaded).toBe(false);
   });
 
-  it('preload still works after AudioContext is set up by play()', async () => {
-    // Start with no AudioContext
+  it('preloads the window after the AudioContext is created lazily', async () => {
     _resetAudioContext();
     vi.stubGlobal('AudioContext', MockAudioContext);
 
-    mockFetchSuccess();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3', 'd.mp3'], preloadNumTracks: 2 });
-    const tracks = (q as unknown as InternalQueue)._tracks;
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3', 'c.mp3', 'd.mp3'],
+      preloadNumTracks: 2,
+    });
+    const tracks = internal(q)._tracks;
 
-    // gotoTrack() creates the AudioContext and triggers preloading (paused, so no deferral)
+    // Paused: no speculative-load deferral. One load at a time: the second
+    // starts once the first reports ready.
     q.gotoTrack(0);
-    await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 0));
+    await flush();
 
-    // The window (the next 2) is preloaded by gotoTrack()'s preload-ahead logic…
     expect(tracks[1].isBufferLoaded).toBe(true);
     expect(tracks[2].isBufferLoaded).toBe(true);
-    // …and nothing outside it.
     expect(tracks[3].isBufferLoaded).toBe(false);
   });
 });
@@ -1396,24 +1163,12 @@ describe('Queue preloading without prior AudioContext', () => {
 // Core invariants — only one track playing at a time
 // ---------------------------------------------------------------------------
 describe('Queue invariant: only one track playing at a time', () => {
-  type InternalTrack = {
-    audioBuffer: AudioBuffer | null;
-    audio: MockAudioElement;
-    isBufferLoaded: boolean;
-    isPlaying: boolean;
-    machineState: string;
-  };
-  type InternalQueue = { _tracks: InternalTrack[]; _scheduledNextIndex: number | null };
-
   function countPlaying(q: Queue): number {
-    // Count tracks with isPlaying=true, EXCLUDING gapless-scheduled future tracks
-    const internal = q as unknown as InternalQueue;
+    // Count tracks with isPlaying=true, EXCLUDING the gapless-scheduled next track
+    const int = internal(q);
     let count = 0;
-    for (let i = 0; i < q.tracks.length; i++) {
-      const t = internal._tracks[i];
-      if (t.isPlaying && internal._scheduledNextIndex !== i) {
-        count++;
-      }
+    for (let i = 0; i < int._tracks.length; i++) {
+      if (int._tracks[i].isPlaying && int._scheduledNextIndex !== i) count++;
     }
     return count;
   }
@@ -1441,7 +1196,6 @@ describe('Queue invariant: only one track playing at a time', () => {
     q.next();
     q.next();
     q.next();
-    // Track 3 (last) should be the only one playing
     expect(q.currentTrackIndex).toBe(3);
     for (let i = 0; i < 3; i++) {
       expect(q.tracks[i].isPlaying).toBe(false);
@@ -1466,6 +1220,7 @@ describe('Queue invariant: only one track playing at a time', () => {
     q.play();
     q.pause();
     expect(q.tracks[0].isPlaying).toBe(false);
+    expect(q.tracks[1].isPlaying).toBe(false);
     expect(q.isPlaying).toBe(false);
     expect(q.isPaused).toBe(true);
   });
@@ -1492,10 +1247,8 @@ describe('Queue seek targets correct track', () => {
     q.play();
     q.next(); // → track 1
     q.seek(42);
-    // Track 1 (current) should have been seeked
-    const tracks = (q as unknown as { _tracks: Array<{ seekTarget: number }> })._tracks;
+    const tracks = internal(q)._tracks;
     expect(tracks[1].seekTarget).toBe(42);
-    // Track 0 should NOT have been seeked
     expect(tracks[0].seekTarget).toBe(0);
   });
 });
@@ -1504,68 +1257,46 @@ describe('Queue seek targets correct track', () => {
 // _scheduledNextIndex cleanup after gapless transition
 // ---------------------------------------------------------------------------
 describe('Queue _scheduledNextIndex cleanup', () => {
-  type InternalTrack = {
-    audioBuffer: AudioBuffer | null;
-    audio: MockAudioElement;
-    isBufferLoaded: boolean;
-  };
-  type InternalQueue = { _tracks: InternalTrack[]; _scheduledNextIndex: number | null };
-
   it('gapless-transitioned track is removed from _scheduledNextIndex', async () => {
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
-    injectBuffer(q, 1, 180);
     q.play();
+    expect(internal(q)._scheduledNextIndex).toBe(1);
 
-    const internal = q as unknown as InternalQueue;
-    // Simulate gapless scheduling for track 1
-    internal._scheduledNextIndex = 1;
-
-    // Track 0 ends → gapless transition to track 1
-    internal._tracks[0].audio.simulateEnded();
-    await Promise.resolve();
+    advanceTime(180);
+    player('a.mp3').end();
+    await flush();
 
     expect(q.currentTrackIndex).toBe(1);
-    // Track 1 should no longer be in scheduledNextIndex — it's the current track now
-    expect(internal._scheduledNextIndex).not.toBe(1);
+    expect(internal(q)._scheduledNextIndex).not.toBe(1);
   });
 
   it('after gapless transition, pause then play works correctly', async () => {
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
-    injectBuffer(q, 1, 180);
     q.play();
 
-    const internal = q as unknown as InternalQueue;
-    internal._scheduledNextIndex = 1;
-
-    // Track 0 ends → gapless to track 1
-    internal._tracks[0].audio.simulateEnded();
-    await Promise.resolve();
+    advanceTime(180);
+    player('a.mp3').end();
+    await flush();
     expect(q.currentTrackIndex).toBe(1);
 
-    // Pause and play should work normally
     q.pause();
     q.play();
     expect(q.isPlaying).toBe(true);
     expect(q.currentTrackIndex).toBe(1);
+    expect(q.tracks[1].isPlaying).toBe(true);
   });
 
   it('after gapless transition, next() properly deactivates gapless-transitioned track', async () => {
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
-    injectBuffer(q, 1, 180);
     q.play();
 
-    const internal = q as unknown as InternalQueue;
-    internal._scheduledNextIndex = 1;
-
-    // Track 0 ends → gapless to track 1
-    internal._tracks[0].audio.simulateEnded();
-    await Promise.resolve();
+    advanceTime(180);
+    player('a.mp3').end();
+    await flush();
     expect(q.currentTrackIndex).toBe(1);
 
-    // Navigate to next track
     q.next();
     expect(q.currentTrackIndex).toBe(2);
-    // Track 1 should be idle and not playing
     expect(q.tracks[1].isPlaying).toBe(false);
     expect(q.tracks[1].machineState).toBe('idle');
   });
@@ -1575,53 +1306,51 @@ describe('Queue _scheduledNextIndex cleanup', () => {
 // Re-entrancy safety: TRACK_ENDED → NEXT transition via queueMicrotask
 // ---------------------------------------------------------------------------
 describe('Queue re-entrancy safety', () => {
-  type InternalTrack = { audio: MockAudioElement; audioBuffer: AudioBuffer | null };
-  type InternalQueue = { _tracks: InternalTrack[] };
-
   it('TRACK_ENDED does not cause stale state reads via re-entrant sends', async () => {
-    // Before the queueMicrotask fix, notifyTrackEnded would synchronously
-    // call queueRef.onTrackEnded → queue sends TRACK_ENDED → queue sends
-    // DEACTIVATE back to the track — all in one call stack. This could cause
-    // stale reads if the track machine hadn't finished its transition.
+    // A track's end reaches the queue in a microtask, not on the engine's
+    // call stack, so the queue never re-enters a track mid-callback.
     const onStartNewTrack = vi.fn();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'], onStartNewTrack });
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3', 'c.mp3'],
+      onStartNewTrack,
+    });
     q.play();
+    onStartNewTrack.mockClear();
 
-    const internal = q as unknown as InternalQueue;
-    // Track 0 ends — notifyTrackEnded is deferred via queueMicrotask
-    internal._tracks[0].audio.simulateEnded();
+    advanceTime(180);
+    player('a.mp3').end();
 
-    // Before microtask fires, queue should still be at track 0
+    // Before the microtask, the queue is still at track 0, which has stopped
     expect(q.currentTrackIndex).toBe(0);
-    // Track 0's machine should already be in idle (track transition is synchronous)
-    expect(q.tracks[0].machineState).toBe('idle');
+    expect(q.tracks[0].isPlaying).toBe(false);
+    expect(onStartNewTrack).not.toHaveBeenCalled();
 
-    // After microtask, queue advances
-    await Promise.resolve();
+    await flush();
     expect(q.currentTrackIndex).toBe(1);
     expect(q.isPlaying).toBe(true);
-    expect(onStartNewTrack).toHaveBeenCalled();
+    expect(q.tracks[0].machineState).toBe('idle');
+    expect(onStartNewTrack).toHaveBeenCalledOnce();
   });
 
   it('rapid track endings via microtask do not corrupt queue state', async () => {
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
     q.play();
 
-    const internal = q as unknown as InternalQueue;
-    // End track 0
-    internal._tracks[0].audio.simulateEnded();
-    await Promise.resolve();
+    advanceTime(180);
+    player('a.mp3').end();
+    await flush();
     expect(q.currentTrackIndex).toBe(1);
 
-    // End track 1
-    internal._tracks[1].audio.simulateEnded();
-    await Promise.resolve();
+    advanceTime(180);
+    player('b.mp3').end();
+    await flush();
     expect(q.currentTrackIndex).toBe(2);
 
-    // Only track 2 should be playing
     expect(q.tracks[0].isPlaying).toBe(false);
     expect(q.tracks[1].isPlaying).toBe(false);
     expect(q.tracks[2].isPlaying).toBe(true);
+    // Track 2 was started gaplessly at 360
+    expect(playStarts('c.mp3')).toEqual([360]);
   });
 });
 
@@ -1629,57 +1358,53 @@ describe('Queue re-entrancy safety', () => {
 // Gapless scheduling context verification
 // ---------------------------------------------------------------------------
 describe('Queue gapless scheduling state', () => {
-  type InternalTrack = {
-    audioBuffer: AudioBuffer | null;
-    audio: MockAudioElement;
-    isBufferLoaded: boolean;
-    scheduledStartContextTime: number | null;
-  };
-  type InternalQueue = { _tracks: InternalTrack[]; _scheduledNextIndex: number | null };
-
-  it('scheduledNextIndex matches the actually-scheduled track', async () => {
-    mockFetchSuccess();
+  it('scheduledNextIndex matches the actually-scheduled track', () => {
+    setFakeDuration('a.mp3', 300);
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    injectBuffer(q, 0, 300);
     q.play();
-    await new Promise((r) => setTimeout(r, 0));
 
-    const internal = q as unknown as InternalQueue;
-    expect(internal._scheduledNextIndex).toBe(1);
-    expect(internal._tracks[1].scheduledStartContextTime).not.toBeNull();
+    expect(internal(q)._scheduledNextIndex).toBe(1);
+    expect(internal(q)._tracks[1].scheduledStartContextTime).toBe(300);
   });
 
   it('scheduledNextIndex is null when no gapless is scheduled', () => {
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
+    // The next track is never preloaded, so it isn't ready to schedule
+    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], preloadNumTracks: 0 });
     q.play();
-    const internal = q as unknown as InternalQueue;
-    expect(internal._scheduledNextIndex).toBeNull();
+    expect(internal(q)._tracks[1].isBufferLoaded).toBe(false);
+    expect(internal(q)._scheduledNextIndex).toBeNull();
+  });
+
+  it('scheduledNextIndex is null in HTML5_ONLY mode', () => {
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3'],
+      playbackMethod: 'HTML5_ONLY',
+    });
+    q.play();
+    expect(internal(q)._scheduledNextIndex).toBeNull();
   });
 
   it('scheduledNextIndex is cleared after track transition', async () => {
-    mockFetchSuccess();
+    setFakeDuration('a.mp3', 300);
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'] });
-    injectBuffer(q, 0, 300);
     q.play();
-    await new Promise((r) => setTimeout(r, 0));
 
-    const internal = q as unknown as InternalQueue;
-    expect(internal._scheduledNextIndex).toBe(1);
+    expect(internal(q)._scheduledNextIndex).toBe(1);
 
-    // Next cancels all gapless
     q.next();
-    // After next(), gapless for track 1 should be cancelled
-    // (track 1 is now current, not a future scheduled track)
-    expect(internal._scheduledNextIndex).toBeNull();
+    // Track 1 is now current, not a future scheduled track
+    expect(internal(q)._scheduledNextIndex).toBeNull();
+
+    // Once track 2 reports ready, it is scheduled at track 1's end
+    await flush();
+    expect(internal(q)._scheduledNextIndex).toBe(2);
+    expect(playStarts('c.mp3')).toEqual([180]);
   });
 });
 
 describe('Queue autoplay blocked', () => {
-  type InternalTrack = { audio: HTMLAudioElement };
-  type InternalQueue = { _tracks: InternalTrack[] };
-
   function getTrackAudio(q: Queue, i: number): HTMLAudioElement {
-    return (q as unknown as InternalQueue)._tracks[i].audio;
+    return audioOf(q, i) as unknown as HTMLAudioElement;
   }
 
   function mockPlayBlocked(audio: HTMLAudioElement): void {
@@ -1688,7 +1413,10 @@ describe('Queue autoplay blocked', () => {
   }
 
   it('transitions to paused when autoplay is blocked', async () => {
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], playbackMethod: 'HTML5_ONLY' });
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3'],
+      playbackMethod: 'HTML5_ONLY',
+    });
     mockPlayBlocked(getTrackAudio(q, 0));
 
     q.play();
@@ -1700,7 +1428,10 @@ describe('Queue autoplay blocked', () => {
   });
 
   it('play() works after autoplay was blocked', async () => {
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], playbackMethod: 'HTML5_ONLY' });
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3'],
+      playbackMethod: 'HTML5_ONLY',
+    });
     const audio = getTrackAudio(q, 0);
     mockPlayBlocked(audio);
 
@@ -1709,7 +1440,6 @@ describe('Queue autoplay blocked', () => {
 
     expect(q.isPaused).toBe(true);
 
-    // Restore play to resolve (user gesture unblocks autoplay)
     vi.spyOn(audio, 'play').mockReturnValue(Promise.resolve());
     q.play();
 
@@ -1718,7 +1448,10 @@ describe('Queue autoplay blocked', () => {
   });
 
   it('gotoTrack with playImmediately transitions to paused when autoplay is blocked', async () => {
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3', 'c.mp3'], playbackMethod: 'HTML5_ONLY' });
+    const q = new Queue({
+      tracks: ['a.mp3', 'b.mp3', 'c.mp3'],
+      playbackMethod: 'HTML5_ONLY',
+    });
     mockPlayBlocked(getTrackAudio(q, 1));
 
     q.gotoTrack(1, true);
@@ -1732,52 +1465,40 @@ describe('Queue autoplay blocked', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Gapless scheduling lookahead guard for HTML5 tracks
+// Gapless scheduling lookahead
 // ---------------------------------------------------------------------------
-describe('Queue gapless scheduling lookahead guard', () => {
-  type InternalTrack = {
-    audioBuffer: AudioBuffer | null;
-    audio: MockAudioElement;
-    isBufferLoaded: boolean;
-    playbackType: string;
-    scheduledStartContextTime: number | null;
-  };
-  type InternalQueue = { _tracks: InternalTrack[]; _scheduledNextIndex: number | null };
-
-  // Note: the prior tests for the HTML5 lookahead guard (>5s remaining defers,
-  // <=5s schedules) targeted a scenario that mid-stream crossover has rendered
-  // unreachable in HYBRID mode — once the buffer is ready, the track is
-  // promoted to Web Audio rather than staying HTML5. The guard is retained as
-  // defence-in-depth in _tryScheduleGapless but the HYBRID-mode path through
-  // it is no longer observable from public API.
-  it('crossover promotes the current track so gapless scheduling is WebAudio→WebAudio', async () => {
-    mockFetchSuccess();
+describe('Queue gapless scheduling lookahead', () => {
+  it('schedules a streaming → streaming transition however far off the end is', () => {
+    setFakeDuration('a.mp3', 300);
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
     q.play();
-    const internal = q as unknown as InternalQueue;
-    (internal._tracks[0].audio as unknown as MockAudioElement).duration = 300;
-    (internal._tracks[0].audio as unknown as MockAudioElement).currentTime = 0;
 
-    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
-
-    expect(q.tracks[0].playbackType).toBe('WEBAUDIO');
-    expect(internal._scheduledNextIndex).toBe(1);
-    expect(internal._tracks[1].scheduledStartContextTime).not.toBeNull();
+    // 300 s remaining: still scheduled (exact end on the AudioContext clock)
+    expect(internal(q)._scheduledNextIndex).toBe(1);
+    expect(internal(q)._tracks[1].scheduledStartContextTime).toBe(300);
   });
 
-  it('does not apply lookahead guard to WebAudio→WebAudio scheduling', async () => {
-    mockFetchSuccess();
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
-    // Inject buffer into track 0 so it plays via WebAudio (single clock, no drift)
-    injectBuffer(q, 0, 300);
+  it('a current track that falls back to HTML5 drops its scheduled transition; the next plays when it ends', async () => {
+    setFakeDuration('a.mp3', 300);
+    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], onError: () => {} });
     q.play();
+    expect(internal(q)._scheduledNextIndex).toBe(1);
 
-    // Let fetch+decode finish for track 1
-    await new Promise((r) => setTimeout(r, 0));
+    advanceTime(10);
+    player('a.mp3').fail();
+    await flush();
 
-    const internal = q as unknown as InternalQueue;
-    // WebAudio track with 300s remaining should still be scheduled (no guard)
-    expect(internal._scheduledNextIndex).toBe(1);
-    expect(internal._tracks[1].scheduledStartContextTime).not.toBeNull();
+    // An element has no exact end: nothing is scheduled against it
+    expect(q.tracks[0].playbackType).toBe('HTML5');
+    expect(q.isPlaying).toBe(true);
+    expect(internal(q)._scheduledNextIndex).toBeNull();
+    expect(internal(q)._tracks[1].scheduledStartContextTime).toBeNull();
+    expect(q.tracks[1].isPlaying).toBe(false);
+
+    audioOf(q, 0).simulateEnded();
+    await flush();
+    expect(q.currentTrackIndex).toBe(1);
+    expect(q.tracks[1].isPlaying).toBe(true);
+    expect(q.tracks[1].playbackType).toBe('WEBAUDIO');
   });
 });

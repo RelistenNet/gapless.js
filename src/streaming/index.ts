@@ -16,3 +16,5 @@ export type { DecoderKind, FrameDecoder, DecodedPcm, IndexedFrame } from './deco
 export { StreamResampler } from './resampler';
 export * from './mp3';
 export * from './timeline';
+export { Mp3Decoding } from './Mp3Decoding';
+export type { PcmSource, PcmRun, PcmRunHooks, PcmStats } from './pcm';

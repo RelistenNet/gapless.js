@@ -140,15 +140,6 @@ function Player({ tracks: list }: { tracks: DemoTrack[] }) {
             onChange={player.setVolume}
             display={`${Math.round(player.volume * 100)}%`}
           />
-          <Slider
-            label="Speed"
-            value={player.playbackRate}
-            min={0.25}
-            max={4}
-            step={0.25}
-            onChange={player.setPlaybackRate}
-            display={`${player.playbackRate.toFixed(2)}×`}
-          />
         </div>
 
         <ol

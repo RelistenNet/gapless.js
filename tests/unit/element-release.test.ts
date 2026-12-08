@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// Releasing an <audio> element (destroy, unload, a blocked play) must not
+// Releasing an <audio> element (destroy, a blocked play) must not
 // hand it its src straight back: Firefox starts a request when src is
 // assigned after load(), even with preload="none". Replacing a queue
 // (switching shows) fired one GET per old track. The src comes back only
@@ -10,6 +10,7 @@ import { describe, it, expect } from 'vitest';
 import { Queue } from '../../src/Queue';
 import { Track } from '../../src/Track';
 import type { MockAudioElement } from '../setup';
+import { playersFor } from '../fakeStreaming';
 
 type Internal = { _tracks: Track[] };
 
@@ -34,7 +35,7 @@ function countSrcSets(el: MockAudioElement): { sets: string[] } {
 
 describe('releasing an element does not start a request', () => {
   it('replacing the queue assigns no src to the old tracks', () => {
-    const q = new Queue({ preloadNumTracks: 0 });
+    const q = new Queue({ preloadNumTracks: 0, playbackMethod: 'HTML5_ONLY' });
     q.setEntries(
       Array.from({ length: 5 }, (_, i) => ({ key: `a${i}`, url: `a${i}.mp3` })),
       { play: false }
@@ -46,10 +47,11 @@ describe('releasing an element does not start a request', () => {
       { play: false }
     );
     expect(counts.map((c) => c.sets)).toEqual(old.map(() => []));
+    expect(old.map((t) => t.audio!.src)).toEqual(old.map(() => ''));
   });
 
   it('destroying a track releases its element without giving it its src back', () => {
-    const q = new Queue({ tracks: ['a.mp3'] });
+    const q = new Queue({ tracks: ['a.mp3'], playbackMethod: 'HTML5_ONLY' });
     const t = (q as unknown as Internal)._tracks[0];
     const el = t.audio as unknown as MockAudioElement;
     const c = countSrcSets(el);
@@ -58,16 +60,28 @@ describe('releasing an element does not start a request', () => {
     expect(el.src).toBe('');
   });
 
-  it('an unloaded primed element gets its src back when it is primed again', () => {
-    const q = new Queue({ tracks: ['a.mp3', 'b.mp3'], playbackMethod: 'HYBRID' });
-    const t = (q as unknown as Internal)._tracks[1];
+  it('a streaming track has no element to release', () => {
+    const q = new Queue({ tracks: ['a.mp3'] });
+    const t = (q as unknown as Internal)._tracks[0];
+    expect(t.playbackType).toBe('WEBAUDIO');
+    expect(t.audio).toBeNull();
+  });
+
+  it('a track that fell back to an element releases it when the queue is replaced', async () => {
+    const q = new Queue({ preloadNumTracks: 0 });
+    q.setEntries([{ key: 'a', url: 'a.mp3' }]);
+    q.play();
+    await Promise.resolve();
+    const t = (q as unknown as Internal)._tracks[0];
+    playersFor('a.mp3')[0].fail(new Error('download failed'));
+    expect(t.playbackType).toBe('HTML5');
     const el = t.audio as unknown as MockAudioElement;
-    t.primeHtml5();
+    expect(el.src).toBe('a.mp3');
     const c = countSrcSets(el);
-    t.unload(); // out of the window: the element stops buffering
+    q.setEntries([{ key: 'b', url: 'b.mp3' }], { play: false });
     expect(c.sets).toEqual([]);
     expect(el.src).toBe('');
-    t.primeHtml5(); // back in it: buffer from the clip start again
-    expect(c.sets).toEqual(['b.mp3']);
+    expect(el.paused).toBe(true);
+    expect(el.load).toHaveBeenCalled();
   });
 });

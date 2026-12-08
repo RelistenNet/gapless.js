@@ -6,7 +6,10 @@
 import { describe, it, expect, vi } from 'vitest';
 import { Queue } from '../../src/Queue';
 import type { Entry } from '../../src/types';
-import { advanceTime, mockFetchSuccess, MockAudioElement } from '../setup';
+import { _streamingDeps } from '../../src/engines/StreamingEngine';
+import { advanceTime } from '../setup';
+import { playersFor } from '../fakeStreaming';
+import type { FakePlayer } from '../fakeStreaming';
 
 const flush = async (n = 20) => {
   for (let i = 0; i < n; i++) await new Promise((r) => setTimeout(r, 0));
@@ -17,9 +20,31 @@ const entry = (key: string): Entry => ({ key, url: `${key}.mp3` });
 // oxlint-disable-next-line typescript/no-explicit-any
 type Internal = any;
 
-/** Playing track 'a', 20 s in, with 'b' decoded and its gapless start scheduled. */
+/**
+ * The player for `url` holds its prepare() open (as while its first frames
+ * download) until the returned release() is called.
+ */
+function holdPrepare(url: string) {
+  let release: () => void = () => {
+    throw new Error(`no prepare held for ${url}`);
+  };
+  const make = _streamingDeps.createPlayer;
+  _streamingDeps.createPlayer = (o) => {
+    const p = make(o) as unknown as FakePlayer;
+    if (p.source.url === url) {
+      const prepare = p.prepare.bind(p);
+      p.prepare = (at, clipEnd, opts) =>
+        new Promise<void>((resolve, reject) => {
+          release = () => void prepare(at, clipEnd, opts).then(resolve, reject);
+        });
+    }
+    return p as never;
+  };
+  return { release: () => release() };
+}
+
+/** Playing track 'a', 20 s in, with 'b' ready and its gapless start scheduled. */
 async function playingWithScheduledNext(keys = ['a', 'b', 'c']) {
-  mockFetchSuccess();
   const q = new Queue();
   q.setEntries(keys.map(entry), { play: false });
   q.play();
@@ -66,20 +91,19 @@ describe('setEntries', () => {
     expectUntouched(spies);
   });
 
-  it('reuses Track instances (and their buffers) for surviving keys', async () => {
+  it('reuses Track instances (and their loaded audio) for surviving keys', async () => {
     const { q, internal } = await playingWithScheduledNext();
     const b = internal._tracks[1];
     expect(b.isBufferLoaded).toBe(true);
-    const fetchSpy = vi.mocked(fetch);
-    const callsBefore = fetchSpy.mock.calls.length;
+    expect(playersFor('b.mp3')).toHaveLength(1);
 
     q.setEntries(['a', 'b', 'c', 'd'].map(entry));
     expect(internal._tracks[1]).toBe(b);
     expect(b.isBufferLoaded).toBe(true);
-    const refetchedB = fetchSpy.mock.calls
-      .slice(callsBefore)
-      .some((c) => String(c[0]).includes('b.mp3'));
-    expect(refetchedB).toBe(false);
+    // Not loaded again: still its one player, still scheduled.
+    expect(playersFor('b.mp3')).toHaveLength(1);
+    expect(playersFor('b.mp3')[0].destroyed).toBe(false);
+    expect(internal._scheduledNext).toBe(b);
   });
 
   it('moves to startKey when the playing key is dropped', async () => {
@@ -89,7 +113,9 @@ describe('setEntries', () => {
     expect(q.currentKey).toBe('y');
     expect(q.isPlaying).toBe(true);
     expect(old.isPlaying).toBe(false);
-    expect((old.audio as MockAudioElement).paused).toBe(true);
+    // Dropped: its player is destroyed, so it makes no more sound.
+    expect(playersFor('a.mp3')[0].destroyed).toBe(true);
+    expect(playersFor('a.mp3')[0].isPlaying).toBe(false);
   });
 
   it('empties the queue', async () => {
@@ -114,15 +140,20 @@ describe('insert', () => {
 
   it('after current cancels the scheduled start of the old next track', async () => {
     const { q, internal } = await playingWithScheduledNext();
+    const n1 = holdPrepare('n1.mp3');
     const b = internal._tracks[1];
     const cancel = vi.spyOn(b, 'cancelGaplessStart');
     q.insert([entry('n1')], { after: 'current' });
     expect(cancel).toHaveBeenCalled();
-    // n1 isn't decoded yet, so nothing is scheduled until it is…
+    expect(b.hasScheduledStart).toBe(false);
+    // n1 isn't ready yet, so nothing is scheduled until it is…
+    await flush();
     expect(internal._scheduledNext).toBeNull();
     // …and once it is, n1 (not b) gets the gapless start.
+    n1.release();
     await flush();
     expect(internal._scheduledNext?.key).toBe('n1');
+    expect(internal._scheduledNext.hasScheduledStart).toBe(true);
   });
 
   it('at the end leaves the gapless schedule alone', async () => {
@@ -195,11 +226,11 @@ describe('advancing after an edit', () => {
     const { q, internal } = await playingWithScheduledNext();
     const b = internal._tracks[1];
     q.remove('b');
-    const send = vi.spyOn(internal._actor, 'send');
+    const transition = vi.spyOn(q as unknown as { _transition: () => void }, '_transition');
     // The dropped track's stale index (1) now belongs to 'c'.
     q.onTrackBufferReady(b);
     q.onPreloadReady(b);
-    expect(send).not.toHaveBeenCalled();
+    expect(transition).not.toHaveBeenCalled();
   });
 
   it('remove(key) on the current track advances', async () => {
