@@ -85,10 +85,36 @@ export function planSeek(
  * After an estimated seek resynced on the frame at `byte`: the frame index we
  * take it to be, and the first raw sample to play (after the preroll).
  */
+/**
+ * Average bytes per audio frame of a LAME CBR file (an 'Info' header with
+ * frame and byte counts), or null for anything else. Every frame of a CBR
+ * stream is that size to within its padding byte, so byte ↔ frame is exact
+ * arithmetic there, where a VBR file needs the TOC's estimate.
+ */
+export function cbrFrameBytes(info: StreamInfo): number | null {
+  const x = info.xing;
+  if (x?.tag !== 'Info' || !x.frames || !x.bytes) return null;
+  return (info.firstFrameOffset + x.bytes - info.audioOffset) / x.frames;
+}
+
+/**
+ * Byte offset of frame `frame` in a CBR stream, rounded down a little: a
+ * fetch from here finds that frame's header (not the next one's) first.
+ */
+function cbrByteOf(info: StreamInfo, perFrame: number, frame: number): number {
+  return Math.max(info.audioOffset, info.audioOffset + Math.round(frame * perFrame) - 2);
+}
+
 export function estimateLanding(
   info: StreamInfo,
   byte: number
 ): { frame: number; keepFrom: number } {
+  const perFrame = cbrFrameBytes(info);
+  if (perFrame !== null) {
+    // CBR: the frame at this byte, exactly.
+    const frame = Math.max(0, Math.round((byte - info.audioOffset) / perFrame));
+    return { frame, keepFrom: (frame + SEEK_PREROLL_FRAMES) * info.samplesPerFrame };
+  }
   const x = info.xing;
   if (!x?.toc || !x.bytes || info.totalSamples === null) {
     throw new Error('gapless streaming: estimateLanding needs a Xing TOC');
@@ -234,8 +260,13 @@ export function planStart(
   if (frame < download.count || download.complete) return cache;
   const x = info.xing;
   if (!x?.toc || !x.bytes || info.totalSamples === null) return cache;
+  const perFrame = cbrFrameBytes(info);
   const dur = info.totalSamples / info.sampleRate;
-  const byte = info.firstFrameOffset + tocByteFor(x.toc, x.bytes, Math.min(1, t / dur));
+  // CBR: the byte of the first pre-roll frame, exactly. VBR: the TOC's estimate.
+  const byte =
+    perFrame !== null
+      ? cbrByteOf(info, perFrame, cache.frame)
+      : info.firstFrameOffset + tocByteFor(x.toc, x.bytes, Math.min(1, t / dur));
   if (byte < download.downloadedTo + SEEK_WAIT_BYTES) return cache;
   return { mode: 'estimate', byte, keepFrom: target };
 }

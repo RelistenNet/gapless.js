@@ -1,21 +1,19 @@
 // ---------------------------------------------------------------------------
 // Crossfades: the next track starts `fade` seconds before the current one
-// ends, on equal-power ramps on each track's own fade node.
+// ends, on equal-power ramps on each track's own fade node. Runs on the fake
+// streaming harness (tests/fakeStreaming.ts): a preloaded track is ready at
+// once, and a playing one has an exact end on the mock AudioContext clock.
 // ---------------------------------------------------------------------------
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { Queue as RealQueue } from '../../src/Queue';
 import type { Track } from '../../src/Track';
 import type { Entry, GaplessOptions } from '../../src/types';
-import {
-  advanceTime,
-  mockFetchSuccess,
-  MockAudioElement,
-  type MockAudioBufferSourceNode,
-} from '../setup';
+import { advanceTime } from '../setup';
+import { playersFor, type FakePlayer } from '../fakeStreaming';
 
-// Every queue a test makes is destroyed after it, so its timers and progress
-// loops can't run on into the next test's mocks.
+// Every queue a test makes is destroyed after it, so its progress loops
+// can't run on into the next test's mocks.
 const queues: RealQueue[] = [];
 class Queue extends RealQueue {
   constructor(...args: ConstructorParameters<typeof RealQueue>) {
@@ -31,6 +29,8 @@ const flush = async (n = 15) => {
   for (let i = 0; i < n; i++) await new Promise((r) => setTimeout(r, 0));
 };
 
+const SR = 44100;
+
 type Gain = {
   value: number;
   setValueAtTime: ReturnType<typeof vi.fn>;
@@ -38,13 +38,11 @@ type Gain = {
   cancelScheduledValues: ReturnType<typeof vi.fn>;
   linearRampToValueAtTime: ReturnType<typeof vi.fn>;
 };
-const fadeGain = (t: Track): Gain => (t as any)._fadeGainNode.gain;
+const fadeGain = (t: Track): Gain => (t as any)._fade.gain;
 const lastCurve = (t: Track) => {
   const calls = fadeGain(t).setValueCurveAtTime.mock.calls;
   return calls.length ? (calls[calls.length - 1] as [Float32Array, number, number]) : null;
 };
-/** Whether a source was stopped on the spot (stop() with no time), not just scheduled to stop. */
-const stoppedNow = (s: MockAudioBufferSourceNode) => s.stop.mock.calls.some((c) => c.length === 0);
 /** Whether the fade node's latest automation is a reset to full level (not a fade curve). */
 const endsAtFull = (t: Track) => {
   const g = fadeGain(t);
@@ -52,21 +50,20 @@ const endsAtFull = (t: Track) => {
     Math.max(0, ...fn.mock.calls.map((c, i) => (keep(c) ? fn.mock.invocationCallOrder[i] : 0)));
   return order(g.setValueAtTime, (c) => c[0] === 1) > order(g.setValueCurveAtTime, () => true);
 };
-const sourcesOf = (t: Track): MockAudioBufferSourceNode[] =>
-  ((t as any).ctx.createBufferSource as ReturnType<typeof vi.fn>).mock.results
-    .map((r) => r.value as MockAudioBufferSourceNode)
-    .filter((s) => s.buffer === t.audioBuffer && s.start.mock.calls.length > 0);
+/** The (newest) fake streaming player of a track. */
+const player = (t: Track): FakePlayer => playersFor(t.sourceUrl).at(-1)!;
+const ops = (p: FakePlayer, op: string) => p.calls.filter((c) => c.op === op);
+const ctxNow = (): number => (globalThis as any)._mockAudioContext.currentTime;
 
 /**
- * Two entries of different files, playing on Web Audio, with the next one
- * decoded. `secondsLeft` puts the current track that close to its end.
+ * Two entries of different files, the first playing, the next one ready.
+ * `secondsLeft` puts the current track that close to its end.
  */
 async function playing(
   entries: Entry[],
   opts: GaplessOptions = {},
   secondsLeft = 10
 ): Promise<{ q: Queue; a: Track; b: Track }> {
-  mockFetchSuccess();
   const q = new Queue({ preloadNumTracks: 1, ...opts });
   q.setEntries(entries);
   q.play();
@@ -89,6 +86,7 @@ describe('crossfade selection', () => {
     const { a, b } = await playing(AB);
     const end = a.playbackEndContextTime!;
     expect(b.scheduledStartContextTime).toBeCloseTo(end, 5);
+    expect(ops(player(b), 'play').at(-1)!.arg).toBe(Math.round(end * SR));
     expect(lastCurve(b)).toBeNull();
     expect(lastCurve(a)).toBeNull();
   });
@@ -98,7 +96,7 @@ describe('crossfade selection', () => {
     const end = a.playbackEndContextTime!;
     const start = b.scheduledStartContextTime!;
     expect(start).toBeCloseTo(end - 4, 5);
-    expect(sourcesOf(b).at(-1)!.start.mock.calls[0][0]).toBeCloseTo(start, 5);
+    expect((ops(player(b), 'play').at(-1)!.arg as number) / SR).toBeCloseTo(start, 4);
 
     const [inCurve, inAt, inDur] = lastCurve(b)!;
     expect([inAt, inDur]).toEqual([start, expect.closeTo(4, 5)]);
@@ -141,17 +139,17 @@ describe('crossfade selection', () => {
     expect(none.b.scheduledStartContextTime).toBeCloseTo(none.a.playbackEndContextTime!, 5);
   });
 
-  it('fades out of a track still on HTML5, but not in HTML5_ONLY mode', async () => {
-    mockFetchSuccess();
+  it('fades out of a streaming track, but not in HTML5_ONLY mode', () => {
     const q = new Queue({ crossfade: 4 });
     q.setEntries(AB);
     const [a, b] = (q as any)._tracks as Track[];
-    expect(a.playbackType).toBe('HTML5');
+    expect(a.playbackType).toBe('WEBAUDIO');
     expect((q as any)._crossfadeWindow(a, b, 100, 90)).toEqual({ start: 96, fade: 4 });
 
     const html5Only = new Queue({ crossfade: 4, playbackMethod: 'HTML5_ONLY' });
     html5Only.setEntries(AB);
     const [c, d] = (html5Only as any)._tracks as Track[];
+    expect(c.playbackType).toBe('HTML5');
     expect((html5Only as any)._crossfadeWindow(c, d, 100, 90)).toEqual({ start: 100, fade: 0 });
   });
 
@@ -162,6 +160,18 @@ describe('crossfade selection', () => {
     expect(b.scheduledStartContextTime).toBeCloseTo(a.playbackEndContextTime! - 3, 5);
     expect(() => q.setCrossfade(-1)).toThrow(/crossfade/);
   });
+
+  it('shortening a pending fade reschedules it at once, at the new length', async () => {
+    // (Was a retry-timer test: with the next track ready, the shorter fade is
+    // scheduled straight away; nothing is deferred.)
+    const { q, a, b } = await playing(AB, { crossfade: 8 }, 12);
+    expect(b.scheduledStartContextTime).toBeCloseTo(a.playbackEndContextTime! - 8, 5);
+    q.setCrossfade(2);
+    expect(b.hasScheduledStart).toBe(true);
+    expect(b.scheduledStartContextTime).toBeCloseTo(a.playbackEndContextTime! - 2, 5);
+    expect(lastCurve(b)![2]).toBeCloseTo(2, 5);
+    expect(lastCurve(a)![2]).toBeCloseTo(2, 5);
+  });
 });
 
 describe('during a crossfade', () => {
@@ -171,16 +181,18 @@ describe('during a crossfade', () => {
     q.setVolume(0.3);
     expect(fadeGain(a).cancelScheduledValues.mock.calls.length).toBe(before[0]);
     expect(lastCurve(b)).toBe(before[1]);
-    expect((a as any).gainNode.gain.value).toBe(0.3);
+    expect((a as any)._gain.gain.value).toBe(0.3);
   });
 
   it('pause stops the incoming track and restores the outgoing level', async () => {
     const { q, a, b } = await playing(AB, { crossfade: 4 });
     advanceTime(7); // 1 s into the fade
-    const incoming = sourcesOf(b).at(-1)!;
+    const incoming = player(b);
+    expect(incoming.isPlaying).toBe(true);
     expect(endsAtFull(a)).toBe(false); // fading out
     q.pause();
-    expect(stoppedNow(incoming)).toBe(true);
+    expect(incoming.isPlaying).toBe(false);
+    expect(b.isPlaying).toBe(false);
     expect(b.scheduledStartContextTime).toBeNull();
     expect(endsAtFull(a)).toBe(true);
   });
@@ -201,21 +213,24 @@ describe('during a crossfade', () => {
   it('the queue moves to the incoming track when the outgoing one ends', async () => {
     const { q, a, b } = await playing(AB, { crossfade: 4 });
     advanceTime(10);
-    const started = sourcesOf(b).length;
-    sourcesOf(a).at(-1)!.simulateEnded();
+    const players = playersFor('b.mp3').length;
+    const plays = ops(player(b), 'play').length;
+    player(a).end();
     await flush(2);
     expect(q.currentTrack?.key).toBe('b');
     expect(b.isPlaying).toBe(true);
-    expect(sourcesOf(b)).toHaveLength(started); // kept playing, not restarted
+    // Kept playing, not restarted.
+    expect(playersFor('b.mp3')).toHaveLength(players);
+    expect(ops(player(b), 'play')).toHaveLength(plays);
     expect(q.currentTrack!.currentTime).toBeCloseTo(4, 1);
   });
 
-  it('a faded-out track still decoded plays at full level when started again', async () => {
-    // Under repeat 'all' with two entries, a is also b's next, so it stays
-    // decoded: going back starts it straight on Web Audio, a fresh start.
+  it('a faded-out track still ready plays at full level when started again', async () => {
+    // Under repeat 'all' with two entries, a is also b's next, so it is
+    // preloaded again: going back starts it at once, a fresh start.
     const { q, a } = await playing(AB, { crossfade: 4, repeat: 'all' });
     advanceTime(10);
-    sourcesOf(a).at(-1)!.simulateEnded();
+    player(a).end();
     await flush(2);
     expect(q.currentTrack?.key).toBe('b');
     expect(a.isBufferLoaded).toBe(true);
@@ -226,18 +241,19 @@ describe('during a crossfade', () => {
     await flush(2);
     expect(q.currentTrack?.key).toBe('a');
     expect(a.playbackType).toBe('WEBAUDIO');
+    expect(a.isPlaying).toBe(true);
     expect(g.setValueAtTime.mock.calls.some((c) => c[0] === 1)).toBe(true);
   });
 
   it('a track that faded out plays at full level when started again', async () => {
-    // The fade completes (a faded to silence and ended), then we go back to
-    // it: nothing is cancelled, so only the fresh start can restore its level.
+    // The fade completes (a faded to silence and ended), then we go back to it.
+    // (Leaving the queue's current position now resets a's fade node at
+    // once; the fresh start resets it again.)
     const { q, a } = await playing(AB, { crossfade: 4 });
     advanceTime(10);
-    sourcesOf(a).at(-1)!.simulateEnded();
+    player(a).end();
     await flush(2);
     expect(q.currentTrack?.key).toBe('b');
-    expect(endsAtFull(a)).toBe(false); // left faded out
     const g = fadeGain(a);
     const resetsBefore = g.setValueAtTime.mock.calls.filter((c) => c[0] === 1).length;
     q.previous();
@@ -249,8 +265,24 @@ describe('during a crossfade', () => {
     expect(g.setValueAtTime.mock.calls.filter((c) => c[0] === 1).length).toBeGreaterThan(
       resetsBefore
     );
-    const now = (a as any).ctx.currentTime;
+    const now = ctxNow();
     if (!endsAtFull(a)) expect(lastCurve(a)![1]).toBeGreaterThan(now + 100);
+  });
+
+  it('a next track not ready by the end starts when the current one ends, at full level', async () => {
+    // preloadNumTracks 0: b is never made ready, so no fade is scheduled.
+    const q = new Queue({ crossfade: 4, preloadNumTracks: 0 });
+    q.setEntries(AB);
+    q.play();
+    await flush();
+    const [a, b] = (q as any)._tracks as Track[];
+    expect(b.hasScheduledStart).toBe(false);
+    advanceTime(180);
+    player(a).end();
+    await flush(2);
+    expect(q.currentTrack?.key).toBe('b');
+    expect(b.isPlaying).toBe(true);
+    expect(endsAtFull(b)).toBe(true);
   });
 });
 
@@ -278,41 +310,55 @@ describe('rescheduling during a crossfade', () => {
     // 3 s into an 8 s fade.
     const { q, a, b } = await playing(AB, { crossfade: 8 });
     advanceTime(5); // 3 s into the fade, 5 s left
-    const incoming = sourcesOf(b).at(-1)!;
-    const started = sourcesOf(b).length;
+    const incoming = player(b);
+    const players = playersFor('b.mp3').length;
+    const calls = incoming.calls.length;
+    const start = b.scheduledStartContextTime;
     q.onTrackBufferReady(a);
     await flush(2);
-    expect(incoming.stop.mock.calls.filter((c) => c.length === 0)).toHaveLength(0);
-    expect(sourcesOf(b)).toHaveLength(started);
+    expect(incoming.calls.slice(calls)).toEqual([]); // not paused, re-prepared or replayed
+    expect(playersFor('b.mp3')).toHaveLength(players);
+    expect(b.scheduledStartContextTime).toBe(start);
   });
 
   it('a seek mid-fade still reschedules', async () => {
     const { q, a, b } = await playing(AB, { crossfade: 8 });
     advanceTime(5);
-    const incoming = sourcesOf(b).at(-1)!;
+    const incoming = player(b);
+    const calls = incoming.calls.length;
     q.seek(a.duration - 20);
     await flush(2);
-    expect(stoppedNow(incoming)).toBe(true);
+    // The incoming track was stopped (it had begun: it is prepared again from its start).
+    expect(incoming.calls.slice(calls).map((c) => c.op)).toContain('pause');
     expect(b.scheduledStartContextTime).toBeCloseTo(a.playbackEndContextTime! - 8, 5);
+  });
+
+  it('an end-time notice with the same end leaves the transition alone', async () => {
+    const { a, b } = await playing(AB, { crossfade: 4 });
+    const start = b.scheduledStartContextTime;
+    const curves = fadeGain(a).setValueCurveAtTime.mock.calls.length;
+    player(a).cb.onEndChanged();
+    await flush(2);
+    expect(b.scheduledStartContextTime).toBe(start);
+    expect(fadeGain(a).setValueCurveAtTime.mock.calls.length).toBe(curves);
   });
 });
 
 describe('scheduling lead for long fades', () => {
   it('a fade longer than the 5 s lookahead is scheduled in time, at full length', async () => {
-    // Regression: with the next track already decoded when the current one
+    // Regression: with the next track already ready when the current one
     // started, nothing scheduled it until 5 s before the end, so every fade
     // was cut to about 5 s. (The lookahead now also leads by the fade.)
-    mockFetchSuccess();
     const q = new Queue({ crossfade: 8, preloadNumTracks: 2 });
     q.setEntries([{ key: 'x', url: 'x.mp3' }, ...AB]);
     q.play();
     await flush();
     const [x, a, b] = (q as any)._tracks as Track[];
-    // x runs into a (a fades in), with b already decoded.
+    // x runs into a (a fades in), with b already ready.
     q.seek(x.duration - 10);
     await flush(2);
     advanceTime(10);
-    sourcesOf(x).at(-1)!.simulateEnded();
+    player(x).end();
     await flush(2);
     expect(q.currentTrack?.key).toBe('a');
     expect(a.playbackType).toBe('WEBAUDIO');
@@ -322,179 +368,11 @@ describe('scheduling lead for long fades', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Crossfades with a track still streaming over HTML5 (not decoded yet): the
-// common case for a short clip of a long file.
-// ---------------------------------------------------------------------------
-
-/** Fetch that never answers for URLs containing any of `hang`: those stay undecoded. */
-function fetchHanging(...hang: string[]) {
-  vi.stubGlobal(
-    'fetch',
-    vi.fn((url: string, init?: RequestInit) => {
-      if (init?.method === 'HEAD') return Promise.resolve({ ok: true, redirected: false, url: '' });
-      if (hang.some((h) => String(url).includes(h))) return new Promise(() => {});
-      return Promise.resolve({ ok: true, arrayBuffer: () => Promise.resolve(new ArrayBuffer(8)) });
-    })
-  );
-}
-
-const el = (t: Track) => t.audio as unknown as MockAudioElement;
-
-/** Put a track playing over HTML5 `left` seconds before the end of a 180 s file. */
-function nearEndOnHtml5(t: Track, left: number) {
-  el(t).simulateLoadedMetadata(180);
-  el(t).currentTime = 180 - left;
-}
-
-describe('crossfades over HTML5', () => {
-  it('streaming → decoded: the outgoing element fades on its fade node', async () => {
-    fetchHanging('a.mp3');
-    const q = new Queue({ crossfade: 4 });
-    q.setEntries(AB);
-    q.play();
-    await flush();
-    const [a, b] = (q as any)._tracks as Track[];
-    b.preload();
-    await flush();
-    expect(a.playbackType).toBe('HTML5');
-    expect(b.isBufferLoaded).toBe(true);
-
-    // The element plays through the fade node, so it can be faded.
-    expect((a as any)._html5GainNode.connect).toHaveBeenCalledWith((a as any)._fadeGainNode);
-    nearEndOnHtml5(a, 8);
-    q.onTrackBufferReady(a); // what the lookahead does
-    await flush(2);
-    const end = (a as any).ctx.currentTime + 8;
-    expect(b.scheduledStartContextTime).toBeCloseTo(end - 4, 5);
-    expect(lastCurve(b)![2]).toBeCloseTo(4, 5);
-    const [out, at, dur] = lastCurve(a)!;
-    expect(out[0]).toBeCloseTo(1, 5);
-    expect([at, dur]).toEqual([expect.closeTo(end - 4, 5), expect.closeTo(4, 5)]);
-  });
-
-  it('decoded → streaming: the incoming track starts over HTML5 at the fade, fading in', async () => {
-    fetchHanging('b.mp3');
-    const { q, a, b } = await playingUndecodedNext();
-    // 4.05 s left: the fade starts 50 ms from now.
-    advanceTime(a.playbackEndContextTime! - 4.05 - (a as any).ctx.currentTime);
-    q.onTrackBufferReady(a);
-    await flush(2);
-    expect(b.hasScheduledStart).toBe(true);
-    expect(b.isPlaying).toBe(false);
-    const [inCurve, at, dur] = lastCurve(b)!;
-    expect(inCurve[0]).toBe(0);
-    expect(dur).toBeCloseTo(4, 1);
-
-    const curves = fadeGain(b).setValueCurveAtTime.mock.calls.length;
-    advanceTime(at - (a as any).ctx.currentTime); // to the fade-in's start
-    await flush();
-    expect(b.machineState).toBe('html5');
-    expect(b.isPlaying).toBe(true);
-    expect(el(b).play).toHaveBeenCalledTimes(1);
-    // play() reset the fade for a fresh start; the fade-in was put back after it.
-    expect(fadeGain(b).setValueCurveAtTime.mock.calls.length).toBe(curves + 1);
-    expect(endsAtFull(b)).toBe(false);
-    expect(lastCurve(b)![1]).toBe(at);
-    expect(lastCurve(a)![1]).toBeCloseTo(at, 5);
-  });
-
-  it('at the handoff the streaming track plays on, not restarted', async () => {
-    fetchHanging('b.mp3');
-    const { q, a, b } = await playingUndecodedNext();
-    advanceTime(a.playbackEndContextTime! - 4.05 - (a as any).ctx.currentTime);
-    q.onTrackBufferReady(a);
-    await flush(2);
-    advanceTime(0.08); // the fade-in's start
-    await flush();
-    advanceTime(4.05);
-    sourcesOf(a).at(-1)!.simulateEnded();
-    await flush(2);
-    expect(q.currentTrack?.key).toBe('b');
-    expect(b.isPlaying).toBe(true);
-    expect(el(b).play).toHaveBeenCalledTimes(1);
-    expect(b.hasScheduledStart).toBe(false);
-  });
-
-  it('if the outgoing track ends before the fade, the incoming one starts at once', async () => {
-    fetchHanging('b.mp3');
-    const { q, a, b } = await playingUndecodedNext();
-    advanceTime(a.playbackEndContextTime! - 8 - (a as any).ctx.currentTime); // fade due in 4 s
-    q.onTrackBufferReady(a);
-    await flush(2);
-    expect(b.hasScheduledStart).toBe(true);
-    expect(b.isPlaying).toBe(false);
-    sourcesOf(a).at(-1)!.simulateEnded(); // well before the fade was due
-    await flush(2);
-    expect(q.currentTrack?.key).toBe('b');
-    expect(b.isPlaying).toBe(true);
-    expect(endsAtFull(b)).toBe(true);
-  });
-
-  it('pause mid-fade stops the streaming incoming track', async () => {
-    fetchHanging('b.mp3');
-    const { q, a, b } = await playingUndecodedNext();
-    advanceTime(a.playbackEndContextTime! - 4.05 - (a as any).ctx.currentTime);
-    q.onTrackBufferReady(a);
-    await flush(2);
-    advanceTime(0.08); // the fade-in's start
-    await flush();
-    expect(b.isPlaying).toBe(true);
-    q.pause();
-    expect(b.isPlaying).toBe(false);
-    expect(el(b).paused).toBe(true);
-    expect(b.hasScheduledStart).toBe(false);
-  });
-
-  it('the incoming decode finishing mid-fade keeps the fade and the schedule', async () => {
-    let release!: () => void;
-    const gate = new Promise<void>((r) => (release = r));
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (url: string, init?: RequestInit) => {
-        if (init?.method === 'HEAD') return { ok: true, redirected: false, url: '' };
-        if (String(url).includes('b.mp3')) await gate;
-        return { ok: true, arrayBuffer: () => Promise.resolve(new ArrayBuffer(8)) };
-      })
-    );
-    const { q, a, b } = await playingUndecodedNext();
-    advanceTime(a.playbackEndContextTime! - 4.05 - (a as any).ctx.currentTime);
-    q.onTrackBufferReady(a);
-    await flush(2);
-    advanceTime(0.08); // the fade-in's start
-    await flush();
-    expect(b.machineState).toBe('html5');
-    const resets = fadeGain(b).setValueAtTime.mock.calls.length;
-    const playCalls = el(b).play.mock.calls.length;
-
-    release();
-    await flush();
-    expect(b.playbackType).toBe('WEBAUDIO'); // crossed over mid-fade
-    expect(fadeGain(b).setValueAtTime.mock.calls.length).toBe(resets); // fade not reset
-    expect(b.isPlaying).toBe(true);
-    expect(el(b).play.mock.calls.length).toBe(playCalls);
-    expect(b.hasScheduledStart).toBe(true);
-  });
-});
-
-/** a decoded and playing on Web Audio; b (the next) still loading. */
-async function playingUndecodedNext() {
-  const q = new Queue({ crossfade: 4 });
-  q.setEntries(AB);
-  q.play();
-  await flush();
-  const [a, b] = (q as any)._tracks as Track[];
-  expect(a.playbackType).toBe('WEBAUDIO');
-  expect(b.isBufferLoaded).toBe(false);
-  return { q, a, b };
-}
-
 describe('the transition after a crossfade', () => {
   it('is scheduled at the handoff, even if the track used up its lookahead while fading in', async () => {
     // Regression: a track that started early (fading in) can spend its one
     // lookahead notice while still incoming, when the queue ignores it. After
     // the handoff nothing asked for its next transition, so it ended in a cut.
-    mockFetchSuccess();
     const q = new Queue({ crossfade: 4, preloadNumTracks: 2 });
     q.setEntries([...AB, { key: 'c', url: 'c.mp3' }]);
     q.play();
@@ -505,12 +383,13 @@ describe('the transition after a crossfade', () => {
     await flush();
     expect(c.isBufferLoaded).toBe(true);
     // b fades in over a's last 4 s, then a ends.
-    advanceTime(a.playbackEndContextTime! - 8 - (a as any).ctx.currentTime);
+    advanceTime(a.playbackEndContextTime! - 8 - ctxNow());
     q.onTrackBufferReady(a);
     await flush(2);
-    (b as any)._actor.send({ type: 'LOOKAHEAD_REACHED' }); // spent while incoming
+    expect(b.hasScheduledStart).toBe(true);
+    (b as any)._notifiedLookahead = true; // spent while incoming
     advanceTime(8);
-    sourcesOf(a).at(-1)!.simulateEnded();
+    player(a).end();
     await flush(2);
     expect(q.currentTrack?.key).toBe('b');
     expect(c.hasScheduledStart).toBe(true);
@@ -541,8 +420,8 @@ describe('codex review: edge cases', () => {
       onEnded,
     });
     advanceTime(10);
-    sourcesOf(b).at(-1)!.simulateEnded(); // the incoming one reports first
-    sourcesOf(a).at(-1)!.simulateEnded();
+    player(b).end(); // the incoming one reports first
+    player(a).end();
     await flush(4);
     expect(onEnded).toHaveBeenCalled();
     expect(q.isPlaying).toBe(false);
@@ -554,93 +433,20 @@ describe('codex review: edge cases', () => {
     const curves = fadeGain(a).setValueCurveAtTime.mock.calls.length;
     q.seek(a.currentTime);
     await flush(2);
-    // The seek restarted a's source (resetting its fade): the fade-out is redone.
+    // The seek restarted a's run (resetting its fade): the fade-out is redone.
     expect(fadeGain(a).setValueCurveAtTime.mock.calls.length).toBeGreaterThan(curves);
-  });
-
-  it('at a slow playback rate a streaming crossfade is still scheduled', async () => {
-    fetchHanging('b.mp3');
-    const { q, a, b } = await playingUndecodedNext();
-    q.setPlaybackRate(0.5);
-    await flush(2);
-    const ctxNow = () => (a as any).ctx.currentTime;
-    advanceTime(a.playbackEndContextTime! - 13 - ctxNow()); // 13 wall s left
-    await flush();
-    advanceTime(5); // 8 wall s left: inside 5 + 4
-    await flush();
-    expect(b.hasScheduledStart).toBe(true);
-  });
-
-  it('setCrossfade schedules a transition when none was', async () => {
-    fetchHanging('b.mp3');
-    const q = new Queue();
-    q.setEntries(AB);
-    q.play();
-    await flush();
-    const [a, b] = (q as any)._tracks as Track[];
-    advanceTime(a.playbackEndContextTime! - 4.5 - (a as any).ctx.currentTime);
-    await flush(); // lookahead spent: nothing to do without a fade, b not decoded
-    expect(b.hasScheduledStart).toBe(false);
-    q.setCrossfade(4);
-    await flush(2);
-    expect(b.hasScheduledStart).toBe(true);
-  });
-});
-
-describe('a deferred transition is retried', () => {
-  it('shortening a pending streaming fade still fades, once the new window comes', async () => {
-    // Codex: an 8 s fade schedules at 13 s left; setCrossfade(2) at 12 s left
-    // cancels it and defers the replacement (horizon 7.5 s), but the lookahead
-    // was spent, so nothing ever retried and the fade became a cut.
-    fetchHanging('b.mp3');
-    const q = new Queue({ crossfade: 8 });
-    q.setEntries(AB);
-    q.play();
-    await flush();
-    const [a, b] = (q as any)._tracks as Track[];
-    const left = (s: number) =>
-      advanceTime(a.playbackEndContextTime! - s - (a as any).ctx.currentTime);
-    left(13);
-    await flush(); // lookahead (13 s) fires and schedules the streaming start
-    expect(b.hasScheduledStart).toBe(true);
-
-    vi.useFakeTimers();
-    try {
-      left(12);
-      q.setCrossfade(2);
-      expect(b.hasScheduledStart).toBe(false); // deferred: not near yet
-      left(7.4);
-      vi.advanceTimersByTime(4700);
-      expect(b.hasScheduledStart).toBe(true);
-      expect(lastCurve(b)![2]).toBeCloseTo(2, 5);
-    } finally {
-      vi.useRealTimers();
-    }
+    expect(endsAtFull(a)).toBe(false);
   });
 });
 
 describe('review: speed changes, entry edits, destroyed tracks', () => {
-  it('changing speed mid-fade keeps both tracks going and retimes the fades', async () => {
+  it('setPlaybackRate is ignored under STREAMING: a scheduled fade stays as it is', async () => {
     const { q, a, b } = await playing(AB, { crossfade: 4 });
-    advanceTime(8); // 2 s into the fade
-    const incoming = sourcesOf(b).at(-1)!;
-    const started = sourcesOf(b).length;
-    q.setPlaybackRate(1.25);
-    await flush(2);
-    expect(sourcesOf(b)).toHaveLength(started); // not restarted
-    expect(stoppedNow(incoming)).toBe(false);
-    expect(incoming.playbackRate.value).toBe(1.25);
-    const end = a.playbackEndContextTime!;
-    const outRamp = (a as any)._fadeGainNode.gain.linearRampToValueAtTime.mock.calls.at(-1);
-    const inRamp = (b as any)._fadeGainNode.gain.linearRampToValueAtTime.mock.calls.at(-1);
-    expect(outRamp).toEqual([0, expect.closeTo(end, 5)]);
-    expect(inRamp).toEqual([1, expect.closeTo(end, 5)]);
-  });
-
-  it('changing speed before the fade starts just reschedules it', async () => {
-    const { q, a, b } = await playing(AB, { crossfade: 4 });
+    const start = b.scheduledStartContextTime;
     q.setPlaybackRate(2);
     await flush(2);
+    expect(q.playbackRate).toBe(1);
+    expect(b.scheduledStartContextTime).toBe(start);
     expect(b.scheduledStartContextTime).toBeCloseTo(a.playbackEndContextTime! - 4, 5);
   });
 
@@ -674,184 +480,121 @@ describe('review: speed changes, entry edits, destroyed tracks', () => {
 
   it('removing the current track does not rebuild audio nodes on it', async () => {
     const { q, a } = await playing(AB, { crossfade: 4 });
-    const ctx = (a as any).ctx;
-    const mediaSources = ctx.createMediaElementSource.mock.calls.length;
+    const ctx = (globalThis as any)._mockAudioContext;
     q.removeTrack(0);
+    const gains = ctx.createGain.mock.calls.length;
     await flush(2);
-    expect((a as any).gainNode).toBeNull();
-    expect(ctx.createMediaElementSource.mock.calls.length).toBe(mediaSources);
+    expect((a as any)._gain).toBeNull();
+    expect((a as any)._output()).toBeNull();
+    expect(ctx.createGain.mock.calls.length).toBe(gains);
   });
 });
 
 describe('the outgoing track stalls while streaming', () => {
-  /** a streaming (not decoded) and routed, b decoded; a 4 s fade scheduled with 8 s left. */
-  async function scheduledFromStreaming() {
-    fetchHanging('a.mp3');
-    const q = new Queue({ crossfade: 4 });
-    q.setEntries(AB);
-    q.play();
-    await flush();
-    const [a, b] = (q as any)._tracks as Track[];
-    b.preload();
-    await flush();
-    nearEndOnHtml5(a, 8);
-    q.onTrackBufferReady(a);
-    await flush(2);
-    expect(a.playbackType).toBe('HTML5');
+  /** a playing, b ready; a 4 s fade scheduled with 8 s left. */
+  async function scheduled() {
+    const { q, a, b } = await playing(AB, { crossfade: 4 }, 8);
     expect(b.hasScheduledStart).toBe(true);
-    return { q, a, b, t0: (a as any).ctx.currentTime as number };
+    return { q, a, b, t0: ctxNow() };
   }
 
   it('before the fade: the transition moves with the new end', async () => {
-    const { q, a, b, t0 } = await scheduledFromStreaming();
+    const { a, b, t0 } = await scheduled();
     expect(b.scheduledStartContextTime).toBeCloseTo(t0 + 4, 5);
-    advanceTime(3); // stalled: the element hasn't moved
-    q.onProgress(a, a.toInfo());
+    player(a).stall();
     await flush(2);
+    // No end while it waits for audio: nothing is scheduled against it.
+    expect(a.playbackEndContextTime).toBeNull();
+    expect(b.hasScheduledStart).toBe(false);
+    expect(endsAtFull(a)).toBe(true);
+    advanceTime(3);
+    player(a).resume();
+    await flush(2);
+    expect(a.playbackEndContextTime).toBeCloseTo(t0 + 3 + 8, 5);
     expect(b.scheduledStartContextTime).toBeCloseTo(t0 + 3 + 4, 5);
   });
 
-  it('mid-fade: the outgoing fade-out is re-aimed at the new end', async () => {
-    const { q, a, t0 } = await scheduledFromStreaming();
-    advanceTime(5); // 1 s into the fade...
-    el(a).currentTime = 175; // ...but the element only got 3 s further (2 s stalled)
-    q.onProgress(a, a.toInfo());
-    const ramp = fadeGain(a).linearRampToValueAtTime.mock.calls.at(-1);
-    expect(ramp).toEqual([0, expect.closeTo(t0 + 5 + 5, 5)]);
-  });
-
-  it('small drift leaves the transition alone', async () => {
-    const { q, a, b } = await scheduledFromStreaming();
-    const start = b.scheduledStartContextTime;
-    advanceTime(1);
-    el(a).currentTime = 172.9; // 0.1 s behind
-    q.onProgress(a, a.toInfo());
-    expect(b.scheduledStartContextTime).toBe(start);
-    expect(fadeGain(a).linearRampToValueAtTime).not.toHaveBeenCalled();
+  it('mid-fade: the fade is dropped, then redone over the time left on resume', async () => {
+    const { a, b, t0 } = await scheduled();
+    advanceTime(5); // 1 s into the fade, 3 s left
+    player(a).stall();
+    await flush(2);
+    expect(b.hasScheduledStart).toBe(false);
+    expect(b.isPlaying).toBe(false);
+    expect(endsAtFull(a)).toBe(true);
+    advanceTime(2);
+    player(a).resume();
+    await flush(2);
+    const end = a.playbackEndContextTime!;
+    expect(end).toBeCloseTo(t0 + 5 + 2 + 3, 5);
+    const start = b.scheduledStartContextTime!;
+    expect(end - start).toBeGreaterThan(2.9);
+    expect(end - start).toBeLessThan(3);
+    expect(lastCurve(a)![1]).toBeCloseTo(start, 5);
+    expect(lastCurve(b)![1]).toBeCloseTo(start, 5);
   });
 });
 
-describe('a track with no end (a live stream)', () => {
-  it('schedules nothing and sets no retry timer', async () => {
-    fetchHanging('a.mp3');
+describe('a track whose length is not known yet', () => {
+  it('schedules nothing', async () => {
     const q = new Queue({ crossfade: 4 });
     q.setEntries(AB);
-    q.play();
-    await flush();
     const [a, b] = (q as any)._tracks as Track[];
-    el(a).simulateLoadedMetadata(Infinity); // live: duration is Infinity
-    const timers = vi.spyOn(globalThis, 'setTimeout');
+    a.preload();
+    // No frame count (no Xing header): the length is known once it has all downloaded.
+    player(a).source.info.totalSamples = null;
+    q.play();
+    await flush();
+    expect(a.isPlaying).toBe(true);
+    expect(b.isBufferLoaded).toBe(true);
     q.onTrackBufferReady(a);
     await flush(2);
-    const retries = timers.mock.calls.filter((c) => typeof c[1] === 'number' && c[1] > 0);
-    timers.mockRestore();
     expect((q as any)._computeTrackEndTime(a)).toBeNull();
-    expect(retries).toHaveLength(0);
-    expect((q as any)._retryTimer).toBeNull();
     expect(b.hasScheduledStart).toBe(false);
-  });
-});
-
-describe('buffering the clip start of a streaming incoming track', () => {
-  it('a reschedule does not restart its download', async () => {
-    fetchHanging('b.mp3');
-    const { q, a, b } = await playingUndecodedNext();
-    advanceTime(a.playbackEndContextTime! - 8 - (a as any).ctx.currentTime);
-    q.onTrackBufferReady(a);
-    await flush(2);
-    expect(b.hasScheduledStart).toBe(true);
-    const loads = el(b).load.mock.calls.length;
-    q.setCrossfade(3); // cancels and reschedules the pending start
-    await flush(2);
-    expect(b.hasScheduledStart).toBe(true);
-    expect(el(b).load.mock.calls.length).toBe(loads);
-  });
-
-  it('starts as soon as the track is next, long before its fade', async () => {
-    fetchHanging('b.mp3');
-    const { a, b } = await playingUndecodedNext();
-    // ~180 s before the fade: nothing is scheduled yet, but b is buffering.
-    expect(b.hasScheduledStart).toBe(false);
-    expect(a.playbackEndContextTime! - (a as any).ctx.currentTime).toBeGreaterThan(100);
-    expect(el(b).preload).toBe('auto');
-    expect(el(b).load).toHaveBeenCalled();
-  });
-
-  it('stops when the track leaves the preload window', async () => {
-    fetchHanging('b.mp3');
-    const { q, b } = await playingUndecodedNext();
-    expect(el(b).preload).toBe('auto');
-    q.setEntries([AB[0]]); // b is gone
-    expect(el(b).preload).toBe('none');
-  });
-
-  it('is not done when the transition into it will not fade', async () => {
-    fetchHanging('b.mp3');
-    const q = new Queue(); // crossfade 0
-    q.setEntries(AB);
-    q.play();
-    await flush();
-    const [, b] = (q as any)._tracks as Track[];
-    expect(el(b).preload).toBe('none');
-  });
-});
-
-describe('decode downloads', () => {
-  it('go out at low priority, so playing elements get the bandwidth first', async () => {
-    const spy = mockFetchSuccess();
-    const q = new Queue();
-    q.setEntries(AB);
-    q.play();
-    await flush();
-    const gets = spy.mock.calls.filter((c) => (c[1] as RequestInit | undefined)?.method !== 'HEAD');
-    expect(gets.length).toBeGreaterThan(0);
-    for (const c of gets) expect((c[1] as RequestInit).priority).toBe('low');
   });
 });
 
 describe('buffering one further ahead during a transition', () => {
-  it('once a fade into b is scheduled, c (fading into after b) starts buffering and stays loaded', async () => {
-    fetchHanging('b.mp3', 'c.mp3');
-    const q = new Queue({ crossfade: 4 });
+  it('while a fade into b is scheduled, c (fading in after b) is kept loaded', async () => {
+    const q = new Queue({ crossfade: 4, preloadNumTracks: 1 });
     q.setEntries([...AB, { key: 'c', url: 'c.mp3' }]);
     q.play();
     await flush();
     const [a, b, c] = (q as any)._tracks as Track[];
-    expect(a.playbackType).toBe('WEBAUDIO');
-    expect(el(c).preload).toBe('none'); // c is two ahead: not yet
-    advanceTime(a.playbackEndContextTime! - 8 - (a as any).ctx.currentTime);
+    expect(playersFor('c.mp3')).toHaveLength(0); // c is two ahead: not yet
+    c.preload();
+    expect(c.isBufferLoaded).toBe(true);
+    advanceTime(a.playbackEndContextTime! - 8 - ctxNow());
     q.onTrackBufferReady(a); // schedules the fade into b
     await flush(2);
     expect(b.hasScheduledStart).toBe(true);
-    expect(el(c).preload).toBe('auto');
     (q as any)._preloadAhead(a); // a later window pass must not release c
-    expect(el(c).preload).toBe('auto');
+    expect(c.isBufferLoaded).toBe(true);
+    expect(player(c).destroyed).toBe(false);
   });
 });
 
 describe('no buffering further ahead after a gapless start', () => {
   it('a gapless a → b leaves c (fading in after b) alone until b is current', async () => {
-    fetchHanging('c.mp3');
     const q = new Queue({ preloadNumTracks: 1 });
     q.setEntries([...AB, { key: 'c', url: 'c.mp3', crossfade: 4 }]);
     q.play();
     await flush();
     const [a, b, c] = (q as any)._tracks as Track[];
-    b.preload();
-    await flush();
     expect(a.playbackType).toBe('WEBAUDIO');
     expect(b.hasScheduledStart).toBe(true); // a → b is gapless, scheduled early
     expect(b.scheduledStartContextTime).toBeCloseTo(a.playbackEndContextTime!, 5);
-    // Never started at all: not started and then released (which would also
-    // leave preload 'none'). Priming and releasing both go through load().
-    expect(el(c).load).not.toHaveBeenCalled();
-    expect(el(c).preload).toBe('none');
+    // Never started at all, and a window pass releases it if it was.
+    expect(playersFor('c.mp3')).toHaveLength(0);
+    c.preload();
+    (q as any)._preloadAhead(a);
+    expect(c.isBufferLoaded).toBe(false);
+    expect(player(c).destroyed).toBe(true);
   });
 });
 
 describe('early buffering respects preloadNumTracks: 0', () => {
-  it('does not buffer the next entry ahead; the transition still primes it when near', async () => {
-    fetchHanging('b.mp3');
+  it('does not load the next entry ahead, so nothing is scheduled into it', async () => {
     const q = new Queue({ crossfade: 4, preloadNumTracks: 0 });
     q.setEntries(AB);
     q.play();
@@ -859,14 +602,14 @@ describe('early buffering respects preloadNumTracks: 0', () => {
     const [a, b] = (q as any)._tracks as Track[];
     (q as any)._preloadAhead(a);
     (q as any)._preloadAhead(a);
-    expect(el(b).load).not.toHaveBeenCalled(); // not primed (nor primed and released)
-    expect(el(b).preload).toBe('none');
+    expect(playersFor('b.mp3')).toHaveLength(0);
+    expect(b.isBufferLoaded).toBe(false);
 
-    // Near the transition, the scheduled streaming start still primes it.
-    advanceTime(a.playbackEndContextTime! - 8 - (a as any).ctx.currentTime);
+    // Near the transition there is still nothing ready to fade into: the
+    // queue moves on when a ends.
+    advanceTime(a.playbackEndContextTime! - 8 - ctxNow());
     q.onTrackBufferReady(a);
     await flush(2);
-    expect(b.hasScheduledStart).toBe(true);
-    expect(el(b).preload).toBe('auto');
+    expect(b.hasScheduledStart).toBe(false);
   });
 });

@@ -142,7 +142,7 @@ class GaplessStore {
       ...(q && {
         current: q.currentTrack,
         tracks: q.tracks,
-        queueState: q.queueSnapshot.state,
+        queueState: q.status,
         volume: q.volume,
         playbackRate: q.playbackRate,
       }),

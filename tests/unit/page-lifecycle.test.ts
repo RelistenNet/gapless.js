@@ -8,14 +8,13 @@
 import { describe, it, expect } from 'vitest';
 import { Queue } from '../../src/Queue';
 import type { Track } from '../../src/Track';
-import { advanceTime, mockFetchSuccess } from '../setup';
+import { advanceTime } from '../setup';
 
 const flush = async (n = 15) => {
   for (let i = 0; i < n; i++) await new Promise((r) => setTimeout(r, 0));
 };
 
 async function playing(volume = 0.8) {
-  mockFetchSuccess();
   const q = new Queue({ volume });
   q.setEntries([
     { key: 'a', url: 'a.mp3' },
@@ -23,8 +22,15 @@ async function playing(volume = 0.8) {
   ]);
   q.play();
   await flush();
-  const [a] = (q as any)._tracks as Track[];
-  return { q, a, gain: (a as any).gainNode.gain, now: () => (a as any).ctx.currentTime as number };
+  const [a, b] = (q as any)._tracks as Track[];
+  const ctx = (globalThis as any)._mockAudioContext;
+  return {
+    q,
+    a,
+    gain: (a as any)._gain.gain,
+    nextGain: (b as any)._gain?.gain,
+    now: () => ctx.currentTime as number,
+  };
 }
 
 const pageEvent = (type: string, persisted = false) =>
@@ -32,14 +38,33 @@ const pageEvent = (type: string, persisted = false) =>
 
 describe('page lifecycle', () => {
   it('pagehide ramps each track to silence over ~25 ms from its current level', async () => {
-    const { gain, now } = await playing();
+    const { a, gain, nextGain, now } = await playing();
+    expect(a.playbackType).toBe('WEBAUDIO');
+    // The next track is preloaded (and scheduled): it has its own output too.
+    expect(nextGain).toBeDefined();
     advanceTime(3);
     pageEvent('pagehide');
-    expect(gain.setValueAtTime.mock.calls.at(-1)).toEqual([0.8, now()]);
-    expect(gain.linearRampToValueAtTime.mock.calls.at(-1)).toEqual([
-      0,
-      expect.closeTo(now() + 0.025, 5),
-    ]);
+    for (const g of [gain, nextGain]) {
+      expect(g.cancelScheduledValues).toHaveBeenLastCalledWith(now());
+      expect(g.setValueAtTime.mock.calls.at(-1)).toEqual([0.8, now()]);
+      expect(g.linearRampToValueAtTime.mock.calls.at(-1)).toEqual([
+        0,
+        expect.closeTo(now() + 0.025, 5),
+      ]);
+    }
+  });
+
+  it('pagehide leaves an HTML5_ONLY element alone (it has no Web Audio output)', async () => {
+    const q = new Queue({ volume: 0.8, playbackMethod: 'HTML5_ONLY' });
+    q.setEntries([{ key: 'a', url: 'a.mp3' }]);
+    q.play();
+    await flush();
+    const [a] = (q as any)._tracks as Track[];
+    expect(a.audio).not.toBeNull();
+    expect((a as any)._gain).toBeNull();
+    pageEvent('pagehide');
+    expect(a.audio!.volume).toBe(0.8);
+    expect(a.isPlaying).toBe(true);
   });
 
   it('a page restored from the back/forward cache gets its volume back', async () => {

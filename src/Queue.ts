@@ -1,8 +1,7 @@
 // ---------------------------------------------------------------------------
-// Queue — public API class; orchestrates tracks via QueueMachine
+// Queue — public API class: the play order, the current track, transitions
 // ---------------------------------------------------------------------------
 
-import { createActor } from 'xstate';
 import { getAudioContext, resumeAudioContext as _resumeAudioContext } from './utils/audioContext';
 import {
   setupMediaSession,
@@ -10,10 +9,7 @@ import {
   updateMediaSessionPlaybackState,
   updateMediaSessionPositionState,
 } from './utils/mediaSession';
-import { createQueueMachine } from './machines/queue.machine';
-import type { PlayList } from './machines/queue.machine';
 import { Track, normalizeClip } from './Track';
-import { StreamTrack } from './StreamTrack';
 import { prewarmDecoders } from './streaming/decoders';
 import type { TrackQueueRef } from './Track';
 import { throttle } from './utils/throttle';
@@ -29,16 +25,11 @@ import type {
   TrackMetadata,
   PlaybackMethod,
   PlaybackType,
+  QueueStatus,
 } from './types';
-
-const MAX_SCHEDULE_LOOKAHEAD = 5;
 
 /** How fast the output fades when the page is going away (see _onPageHide). */
 const UNLOAD_FADE_SEC = 0.025;
-/** The longest delay setTimeout supports. */
-const MAX_TIMER_MS = 2 ** 31 - 1;
-/** Leeway past the scheduling horizon, so a lookahead notice right at it isn't refused. */
-const HORIZON_SLACK_SEC = 0.5;
 /** A crossfade shorter than this is played as a gapless cut instead. */
 const MIN_CROSSFADE_SEC = 0.1;
 /** How far a fade in progress tolerates its end time moving before it is redone. */
@@ -96,7 +87,19 @@ function getSilentWavUrl(): string {
 
 export class Queue implements TrackQueueRef {
   private _tracks: Track[] = [];
-  private readonly _actor;
+  /**
+   * idle: nothing started (or the list emptied). playing / paused: a current
+   * track, playing or not. ended: the last track finished.
+   */
+  private _status: QueueStatus = 'idle';
+  /** The current track (by reference: its position belongs to _tracks). */
+  private _current: Track | null = null;
+  /** A transition is running: events it raises wait their turn (see _transition). */
+  private _inTransition = false;
+  /** destroy() was called: nothing moves any more (media keys included). */
+  private _destroyed = false;
+  private readonly _pendingTransitions: Array<() => void> = [];
+  private _wasPlaying = false;
 
   private readonly _onProgress?: (info: TrackInfo) => void;
   private readonly _onEnded?: () => void;
@@ -163,9 +166,6 @@ export class Queue implements TrackQueueRef {
     for (const t of this._tracks) t.setVolume(this._volume);
   };
 
-  /** Retries a transition deferred until it is near (see _tryScheduleGapless). */
-  private _retryTimer: ReturnType<typeof setTimeout> | null = null;
-
   /** @internal Index of the scheduled track (debugging and tests). */
   get _scheduledNextIndex(): number | null {
     return this._scheduledNext ? this._tracks.indexOf(this._scheduledNext) : null;
@@ -193,7 +193,7 @@ export class Queue implements TrackQueueRef {
       onDebug,
       onBuffering,
       streaming,
-      playbackMethod = 'HYBRID',
+      playbackMethod: requestedMethod = 'STREAMING',
       trackMetadata = [],
       volume: initialVolume = 1,
       preloadNumTracks = 1,
@@ -208,6 +208,9 @@ export class Queue implements TrackQueueRef {
     this._volume = Math.min(1, Math.max(0, initialVolume));
     this._preloadNumTracks = Math.max(0, preloadNumTracks);
     this._playbackRate = Math.min(4, Math.max(0.25, initialPlaybackRate));
+    // Anything but HTML5_ONLY streams (an old 'HYBRID' from plain JS included).
+    const playbackMethod: PlaybackMethod =
+      requestedMethod === 'HTML5_ONLY' ? 'HTML5_ONLY' : 'STREAMING';
     this.playbackMethod = playbackMethod;
     this._onBuffering = onBuffering;
     this._streamingOptions = streaming ?? {};
@@ -243,139 +246,15 @@ export class Queue implements TrackQueueRef {
       })
     );
 
-    // -----------------------------------------------------------------------
-    // Wire up the queue machine with real action implementations.
-    //
-    // IMPORTANT: actions receive ({ context }) which reflects the in-progress
-    // context (updated by prior assign() calls within the same transition).
-    // Do NOT use this._actor.getSnapshot() inside actions — that returns the
-    // pre-transition snapshot and won't reflect intermediate assign() updates.
-    // -----------------------------------------------------------------------
-    // The machine asks the queue about order; repeat lives here, in _nextOf.
-    const list: PlayList<Track> = {
-      next: (t) => this._nextOf(t),
-      previous: (t) => this._tracks[this._tracks.indexOf(t) - 1] ?? null,
-      first: () => this._tracks[0] ?? null,
-      size: () => this._tracks.length,
-      repeatsCurrent: () =>
-        this._repeat === 'one' || (this._repeat === 'all' && this._tracks.length === 1),
-    };
-
-    const machine = createQueueMachine<Track>({
-      current: this._tracks[0] ?? null,
-      list,
-    }).provide({
-      actions: {
-        deactivateCurrent: ({ context }) => {
-          context.current?.deactivate();
-        },
-        deactivateEndedTrack: ({ context }) => {
-          context.current?.deactivate();
-        },
-        activateCurrent: ({ context }) => {
-          context.current?.activate();
-        },
-        playOrContinueGapless: ({ context }) => {
-          const cur = context.current;
-          if (!cur) return;
-          if (this._scheduledNext !== cur) {
-            cur.play();
-          } else {
-            this._scheduledNext = null;
-            this._scheduledFor = null;
-            // A crossfade start over HTML5 is now just the track playing on.
-            cur.takeOverScheduledStart();
-            // It already finished (its end notice came first, while it
-            // wasn't current yet): end it now rather than sit silent.
-            if (this._scheduledEndedEarly === cur) {
-              this._scheduledEndedEarly = null;
-              queueMicrotask(() => this.onTrackEnded(cur));
-              return;
-            }
-            // Ask for its own next transition now: a track that started early
-            // may have spent its lookahead notice while it was still incoming.
-            queueMicrotask(() => {
-              if (this._currentTrack === cur && this.isPlaying) this._tryScheduleGapless(cur);
-            });
-            this.onDebug(
-              `onTrackEnded: gapless track ${cur.key} — sourceNode=${cur.hasSourceNode} isPlaying=${cur.isPlaying} machineState=${cur.machineState}`
-            );
-            cur.startProgressLoop();
-          }
-        },
-        cancelAllGapless: () => this._cancelScheduledGapless(),
-        notifyStartNewTrack: ({ context }) => {
-          if (context.current) this._onStartNewTrack?.(context.current.toInfo());
-        },
-        notifyPlayNextTrack: ({ context }) => {
-          if (context.current) this._onPlayNextTrack?.(context.current.toInfo());
-        },
-        notifyPlayPreviousTrack: ({ context }) => {
-          if (context.current) this._onPlayPreviousTrack?.(context.current.toInfo());
-        },
-        notifyEnded: () => this._onEnded?.(),
-        updateMediaSessionMetadata: ({ context }) => {
-          if (context.current) updateMediaSessionMetadata(context.current.metadata);
-        },
-        preloadAhead: ({ context }) => {
-          this._preloadAhead(context.current);
-        },
-        playCurrent: ({ context }) => {
-          context.current?.play();
-        },
-        pauseCurrent: ({ context }) => {
-          context.current?.pause();
-        },
-        seekCurrent: ({ context, event }) => {
-          const e = event as { type: 'SEEK'; time: number };
-          context.current?.seek(e.time);
-        },
-        seekCurrentToStartTime: ({ context, event }) => {
-          const e = event as { type: 'GOTO'; startTime?: number };
-          context.current?.seek(e.startTime ?? 0);
-        },
-        scheduleGapless: ({ context }) => {
-          this._tryScheduleGapless(context.current);
-        },
-        cancelScheduledGapless: () => {
-          this._cancelScheduledGapless();
-        },
-        cancelAndRescheduleGapless: ({ context, event }) => {
-          // A seek restarts the current track's source, which resets its
-          // fade-out: always redo the transition. Other callers (a buffer or
-          // lookahead notice) may keep one that comes out the same.
-          this._rescheduleGapless(context.current, event.type === 'SEEK');
-        },
-      },
-    });
-
-    this._actor = createActor(machine);
-
-    let wasPlaying = false;
-    this._actor.subscribe((snapshot) => {
-      this._emitChange();
-      const playing = snapshot.value === 'playing';
-      // Media Session handlers are page-global. With several queues on one
-      // page, the one that starts playing takes over the OS controls.
-      if (playing && !wasPlaying) this._claimMediaSession();
-      wasPlaying = playing;
-      updateMediaSessionPlaybackState(playing);
-      if (playing) {
-        this._startMediaSessionAnchor();
-      } else {
-        this._stopMediaSessionAnchor();
-      }
-    });
-
-    this._actor.start();
-
+    this._current = this._tracks[0] ?? null;
+    this._afterTransition();
     setupMediaSession(this._mediaSessionHandlers);
   }
 
   private readonly _mediaSessionHandlers = {
     onPlay: () => this.play(),
     onPause: () => {
-      if (this._actor.getSnapshot().value === 'playing') this.pause();
+      if (this._status === 'playing') this.pause();
     },
     onNext: () => this.next(),
     onPrevious: () => this.previous(),
@@ -395,15 +274,15 @@ export class Queue implements TrackQueueRef {
 
   play(): void {
     if (!this._currentTrack) return;
-    this._actor.send({ type: 'PLAY' });
+    this._transition(() => this._play());
   }
 
   pause(): void {
-    this._actor.send({ type: 'PAUSE' });
+    this._transition(() => this._pause());
   }
 
   togglePlayPause(): void {
-    if (this._actor.getSnapshot().value === 'playing') {
+    if (this._status === 'playing') {
       this.pause();
     } else {
       this.play();
@@ -414,30 +293,30 @@ export class Queue implements TrackQueueRef {
     const cur = this._currentTrack;
     if (!cur || this._nextOf(cur) === null) return;
 
-    this._actor.send({ type: 'NEXT' });
+    this._transition(() => this._skip('next'));
   }
 
   previous(): void {
     const ct = this._currentTrack;
     if (ct && ct.currentTime > 8) {
-      this._actor.send({ type: 'SEEK', time: 0 });
+      this.seek(0);
       return;
     }
 
-    this._actor.send({ type: 'PREVIOUS' });
+    this._transition(() => this._skip('previous'));
   }
 
   gotoTrack(index: number, playImmediately = false, startTime?: number): void {
     const track = this._tracks[index];
     if (!track) return;
     this.onDebug(
-      `gotoTrack(${index} = ${track.key}, playImmediately=${playImmediately}, startTime=${startTime}) queueState=${this._actor.getSnapshot().value} current=${this.currentKey}`
+      `gotoTrack(${index} = ${track.key}, playImmediately=${playImmediately}, startTime=${startTime}) queueState=${this._status} current=${this.currentKey}`
     );
-    this._actor.send({ type: 'GOTO', track, playImmediately, startTime });
+    this._transition(() => this._goto(track, playImmediately, startTime));
   }
 
   seek(time: number): void {
-    this._actor.send({ type: 'SEEK', time });
+    this._transition(() => this._seek(time));
   }
 
   setVolume(volume: number): void {
@@ -452,28 +331,10 @@ export class Queue implements TrackQueueRef {
       if (rate !== 1) this.onDebug(`STREAMING plays at rate 1: setPlaybackRate(${rate}) ignored`);
       return;
     }
+    // HTML5_ONLY: nothing is scheduled, so the current element is all that changes.
     const clamped = Math.min(4, Math.max(0.25, rate));
     this._playbackRate = clamped;
-    const cur = this._currentTrack;
-    cur?.setPlaybackRate(clamped);
-    // Mid-fade, both tracks are audible: rescheduling would restart the
-    // incoming one and snap the outgoing one back to full level. Run both at
-    // the new rate instead and re-aim the fades at the new end time.
-    const next = this._scheduledNext;
-    const was = this._scheduledFor;
-    const ctx = getAudioContext();
-    if (cur && next && was && ctx && was.want > 0 && was.start <= ctx.currentTime) {
-      next.setPlaybackRate(clamped);
-      const end = this._computeTrackEndTime(cur);
-      if (end !== null) {
-        cur.retimeFade(0, end);
-        next.retimeFade(1, end);
-        this._scheduledFor = { ...was, endTime: end };
-        return;
-      }
-    }
-    this._cancelScheduledGapless();
-    if (this.isPlaying) this._tryScheduleGapless(cur);
+    this._currentTrack?.setPlaybackRate(clamped);
   }
 
   addTrack(url: string, options: AddTrackOptions = {}): void {
@@ -485,7 +346,6 @@ export class Queue implements TrackQueueRef {
       trackUrl: url,
       queue: this,
       key: options.key ?? this._newKey(),
-      skipHEAD: options.skipHEAD,
       metadata,
       start: options.start,
       end: options.end,
@@ -493,7 +353,7 @@ export class Queue implements TrackQueueRef {
     });
     this._tracks.push(track);
     this._orderVersion++;
-    this._actor.send({ type: 'LIST_CHANGED', current: this._currentTrack ?? track });
+    this._transition(() => this._listChanged(this._currentTrack ?? track));
     // Appending can change what plays next: on the last track it becomes the
     // new entry, and under repeat 'all' that replaces a scheduled wrap to 0.
     this._rescheduleIfNextChanged();
@@ -510,7 +370,7 @@ export class Queue implements TrackQueueRef {
     // If it was current, the track that took its place plays next (or, if it
     // was last, the one before it).
     const successor = this._tracks[index] ?? this._tracks[index - 1] ?? null;
-    this._actor.send({ type: 'REMOVE_TRACK', track: removed, successor });
+    this._transition(() => this._removed(removed, successor));
   }
 
   // --------------------------------------------------------------------------
@@ -569,14 +429,9 @@ export class Queue implements TrackQueueRef {
     const start =
       (opts.startKey ? next.find((t) => t.key === opts.startKey) : undefined) ?? next[0] ?? null;
     const play = opts.play ?? this.isPlaying;
-    this._actor.send({ type: 'LIST_CHANGED', current: start });
+    this._transition(() => this._listChanged(start));
     if (!start) return;
-    this._actor.send({
-      type: 'GOTO',
-      track: start,
-      playImmediately: play,
-      startTime: opts.startTime,
-    });
+    this._transition(() => this._goto(start, play, opts.startTime));
   }
 
   /** Insert entries after a key, after the current entry, or at either end. */
@@ -663,7 +518,6 @@ export class Queue implements TrackQueueRef {
         key: t.key,
         url: t.sourceUrl,
         metadata: t.metadata,
-        ...(t.skipHEAD ? { skipHEAD: true } : {}),
         ...(t.clipStart > 0 ? { start: t.clipStart } : {}),
         ...(t.clipEnd !== null ? { end: t.clipEnd } : {}),
         ...(t.crossfadeIn !== null ? { crossfade: t.crossfadeIn } : {}),
@@ -732,13 +586,15 @@ export class Queue implements TrackQueueRef {
       window.removeEventListener('pagehide', this._onPageHide);
       window.removeEventListener('pageshow', this._onPageShow);
     }
-    if (this._retryTimer !== null) clearTimeout(this._retryTimer);
-    this._retryTimer = null;
     this._stopMediaSessionAnchor();
     this._mediaSessionAnchor = null;
+    this._destroyed = true;
+    this._cancelScheduledGapless();
     for (const track of this._tracks) track.destroy();
     this._tracks = [];
-    this._actor.stop();
+    this._current = null;
+    this._status = 'idle';
+    this._pendingTransitions.length = 0;
     this._changeListeners.clear();
   }
 
@@ -761,11 +617,11 @@ export class Queue implements TrackQueueRef {
   }
 
   get isPlaying(): boolean {
-    return this._actor.getSnapshot().value === 'playing';
+    return this._status === 'playing';
   }
 
   get isPaused(): boolean {
-    return this._actor.getSnapshot().value === 'paused';
+    return this._status === 'paused';
   }
 
   get volume(): number {
@@ -789,20 +645,9 @@ export class Queue implements TrackQueueRef {
     return this._playbackRate;
   }
 
-  /** The queue machine's state name, with positions derived for debugging. */
-  get queueSnapshot(): {
-    state: string;
-    context: { currentTrackIndex: number; trackCount: number; currentKey: string | null };
-  } {
-    const snap = this._actor.getSnapshot();
-    return {
-      state: snap.value as string,
-      context: {
-        currentTrackIndex: this.currentTrackIndex,
-        trackCount: this._tracks.length,
-        currentKey: this.currentKey,
-      },
-    };
+  /** idle, playing, paused or ended (see QueueStatus). */
+  get status(): QueueStatus {
+    return this._status;
   }
 
   // --------------------------------------------------------------------------
@@ -810,30 +655,25 @@ export class Queue implements TrackQueueRef {
   // --------------------------------------------------------------------------
 
   onTrackEnded(track: Track): void {
-    const snap = this._actor.getSnapshot();
     this.onDebug(
-      `onTrackEnded track=${track.key} queueState=${snap.value} current=${this.currentKey}`
+      `onTrackEnded track=${track.key} queueState=${this._status} current=${this.currentKey}`
     );
-    if (track !== snap.context.current) {
+    if (track !== this._current) {
       // An incoming track can end before its handoff; remember it for then.
       if (track === this._scheduledNext) this._scheduledEndedEarly = track;
       return;
     }
 
-    this._actor.send({ type: 'TRACK_ENDED' });
-    this.onDebug(
-      `onTrackEnded after TRACK_ENDED → queueState=${this._actor.getSnapshot().value} current=${this.currentKey}`
-    );
+    this._transition(() => this._trackEnded());
   }
 
   onTrackBufferReady(track: Track): void {
     if (!this._owns(track)) return;
-    this._actor.send({ type: 'TRACK_LOADED', track });
+    this._transition(() => this._trackLoaded(track));
   }
 
   onProgress(track: Track, info: TrackInfo): void {
     if (track !== this._currentTrack) return;
-    this._reconcileStreamingTransition(track);
     if (!isNaN(info.duration)) {
       this._throttledUpdatePositionState(info.duration, info.currentTime, this._playbackRate);
     }
@@ -845,7 +685,7 @@ export class Queue implements TrackQueueRef {
   }
 
   onPlayBlocked(): void {
-    this._actor.send({ type: 'PAUSE' });
+    this._transition(() => this._pause());
     this._onPlayBlocked?.();
   }
 
@@ -858,17 +698,18 @@ export class Queue implements TrackQueueRef {
     return this._tracks.indexOf(track);
   }
 
-  onTimingChanged(track: Track): void {
-    if (track === this._currentTrack) this._reconcileStreamingTransition(track);
-  }
-
-  /** STREAMING: a track's end time moved (stall, resume, true end known). Redo its transition. */
+  /** A track's end time moved (stall, resume, true end known, fallback). Redo its transition. */
   onEndTimeChanged(track: Track): void {
     if (track === this._currentTrack && this.isPlaying) {
       this.onDebug(`end time of ${track.key} changed: rescheduling its transition`);
       this._rescheduleGapless(track);
-    } else if (track === this._scheduledNext) {
-      // The incoming track can't keep its start (it fell back): schedule again.
+    } else if (
+      track === this._scheduledNext &&
+      (track.playbackType !== 'WEBAUDIO' || !track.hasScheduledStart)
+    ) {
+      // The incoming track can't keep its start (it fell back): schedule
+      // again. Any other change to its end (a landing corrected, its length
+      // becoming known) leaves its start, which may already be audible, alone.
       this._cancelScheduledGapless();
       if (this.isPlaying) this._tryScheduleGapless(this._currentTrack);
     }
@@ -880,38 +721,6 @@ export class Queue implements TrackQueueRef {
     this._onBuffering?.(buffering, track.toInfo());
   }
 
-  /**
-   * A transition timed from a streaming track's predicted end goes wrong if
-   * the element stalls: its clock stops while the AudioContext's runs on.
-   * When the prediction moves by more than FADE_DRIFT_SEC, re-aim: before
-   * the fade nothing is audible yet, so reschedule; mid-fade, retime the
-   * outgoing fade-out to the new end (the incoming track plays on).
-   */
-  private _reconcileStreamingTransition(current: Track): void {
-    const was = this._scheduledFor;
-    const next = this._scheduledNext;
-    const ctx = getAudioContext();
-    if (!was || !next || !ctx || was.type !== 'HTML5' || current.playbackType !== 'HTML5') return;
-    if (!current.isPlaying) return;
-    const end = this._computeTrackEndTime(current);
-    if (end === null || Math.abs(end - was.endTime) <= FADE_DRIFT_SEC) return;
-    if (was.start <= ctx.currentTime) {
-      // Already under way. A gapless start that has begun is left be (the
-      // mute at the old end silences the stalled element, as before).
-      if (was.want <= 0) return;
-      this.onDebug(
-        `stream moved ${next.key}'s fade: end ${was.endTime.toFixed(2)} → ${end.toFixed(2)}`
-      );
-      current.retimeFade(0, end);
-      this._scheduledFor = { ...was, endTime: end };
-    } else {
-      this.onDebug(
-        `stream moved ${next.key}'s start: end ${was.endTime.toFixed(2)} → ${end.toFixed(2)}`
-      );
-      this._rescheduleGapless(current, true);
-    }
-  }
-
   crossfadeAfter(track: Track): number {
     const next = this._scheduleTargetOf(track);
     return next ? (next.crossfadeIn ?? this._crossfade) : 0;
@@ -919,6 +728,240 @@ export class Queue implements TrackQueueRef {
 
   onDebug(msg: string): void {
     this._onDebug?.(msg);
+  }
+
+  // --------------------------------------------------------------------------
+  // Transitions
+  //
+  // Each changes the status and the current track and runs the side effects
+  // that go with it, in order. The status is set last, as the effects see
+  // the queue as it was until the transition completes. Ignored where it
+  // doesn't apply (a seek while idle, a pause while not playing).
+  // --------------------------------------------------------------------------
+
+  /**
+   * Run a transition, then the effects of the status it left (see
+   * _afterTransition). One raised while another runs (a callback from a
+   * track it started) waits until that one is done.
+   */
+  private _transition(run: () => void): void {
+    if (this._destroyed) return;
+    if (this._inTransition) {
+      this._pendingTransitions.push(run);
+      return;
+    }
+    this._inTransition = true;
+    try {
+      run();
+      this._afterTransition();
+      for (
+        let next = this._pendingTransitions.shift();
+        next;
+        next = this._pendingTransitions.shift()
+      ) {
+        next();
+        this._afterTransition();
+      }
+    } finally {
+      this._inTransition = false;
+      this._pendingTransitions.length = 0;
+    }
+  }
+
+  /** Effects of the status: onChange, and the OS media controls. */
+  private _afterTransition(): void {
+    this._emitChange();
+    const playing = this._status === 'playing';
+    // Media Session handlers are page-global. With several queues on one
+    // page, the one that starts playing takes over the OS controls.
+    if (playing && !this._wasPlaying) this._claimMediaSession();
+    this._wasPlaying = playing;
+    updateMediaSessionPlaybackState(playing);
+    if (playing) this._startMediaSessionAnchor();
+    else this._stopMediaSessionAnchor();
+  }
+
+  private _play(): void {
+    if (this._status === 'playing') return;
+    // From the end of the list: start over.
+    if (this._status === 'ended') this._current = this._tracks[0] ?? null;
+    const cur = this._current;
+    cur?.play();
+    this._updateMetadata();
+    this._preloadAhead(cur);
+    this._tryScheduleGapless(cur);
+    this._status = 'playing';
+  }
+
+  private _pause(): void {
+    if (this._status !== 'playing') return;
+    this._cancelScheduledGapless();
+    this._current?.pause();
+    this._status = 'paused';
+  }
+
+  /** next() / previous(): move and play, from playing or paused. */
+  private _skip(dir: 'next' | 'previous'): void {
+    if (this._status !== 'playing' && this._status !== 'paused') return;
+    const old = this._current;
+    if (!old) return;
+    old.deactivate();
+    this._cancelScheduledGapless();
+    const to =
+      (dir === 'next' ? this._nextOf(old) : this._tracks[this._tracks.indexOf(old) - 1]) ?? old;
+    this._current = to;
+    to.activate();
+    to.play();
+    this._onStartNewTrack?.(to.toInfo());
+    if (dir === 'next') this._onPlayNextTrack?.(to.toInfo());
+    else this._onPlayPreviousTrack?.(to.toInfo());
+    this._updateMetadata();
+    this._preloadAhead(to);
+    this._status = 'playing';
+  }
+
+  private _goto(track: Track, play: boolean, startTime?: number): void {
+    this._current?.deactivate();
+    this._cancelScheduledGapless();
+    this._current = track;
+    if (play) {
+      track.activate();
+      track.seek(startTime ?? 0);
+      track.play();
+      this._onStartNewTrack?.(track.toInfo());
+      this._updateMetadata();
+    } else {
+      track.seek(startTime ?? 0);
+    }
+    this._preloadAhead(track);
+    // Going to a track without playing it stops the old one: paused on the new one.
+    this._status = play ? 'playing' : 'paused';
+  }
+
+  private _seek(time: number): void {
+    const cur = this._current;
+    if (this._status === 'playing') {
+      cur?.seek(time);
+      // A seek restarts the current track's run, which resets its fade-out:
+      // always redo the transition.
+      this._rescheduleGapless(cur, true);
+    } else if (this._status === 'paused') {
+      cur?.seek(time);
+    }
+  }
+
+  /** `removed` has left _tracks; `successor` takes its place if it was current. */
+  private _removed(removed: Track, successor: Track | null): void {
+    const wasCurrent = removed === this._current;
+    const empty = this._tracks.length === 0;
+    const s = this._status;
+    if ((s === 'playing' || s === 'paused') && (empty || wasCurrent)) {
+      this._cancelScheduledGapless();
+    }
+    if (wasCurrent) this._current = successor;
+    if (s !== 'playing' && s !== 'paused') return;
+    if (empty) {
+      this._status = 'idle';
+      return;
+    }
+    const cur = this._current;
+    if (s === 'playing' && wasCurrent && cur) {
+      cur.activate();
+      cur.play();
+      this._onStartNewTrack?.(cur.toInfo());
+      this._updateMetadata();
+    } else if (s === 'playing') {
+      this._rescheduleGapless(cur);
+    }
+    this._preloadAhead(cur);
+  }
+
+  private _trackEnded(): void {
+    const s = this._status;
+    const ended = this._current;
+    if ((s !== 'playing' && s !== 'paused') || !ended) return;
+    const repeats = this._repeat === 'one' || (this._repeat === 'all' && this._tracks.length === 1);
+    const next = this._nextOf(ended);
+    ended.deactivate();
+    if (repeats) {
+      // Repeat one: restart the track that just ended (not sample-gapless).
+      if (s === 'playing') {
+        this._cancelScheduledGapless();
+        ended.activate();
+        ended.seek(0);
+        ended.play();
+        this._onStartNewTrack?.(ended.toInfo());
+        this._updateMetadata();
+        this._preloadAhead(ended);
+      } else {
+        ended.seek(0);
+        this._onStartNewTrack?.(ended.toInfo());
+      }
+      return;
+    }
+    if (!next) {
+      this._onEnded?.();
+      this._status = 'ended';
+      return;
+    }
+    this._current = next;
+    if (s === 'playing') this._continueInto(next);
+    this._onStartNewTrack?.(next.toInfo());
+    if (s === 'playing') this._onPlayNextTrack?.(next.toInfo());
+    this._updateMetadata();
+    this._preloadAhead(next);
+  }
+
+  /** The current track ended while playing: `next` plays on, gaplessly if it was scheduled. */
+  private _continueInto(next: Track): void {
+    if (this._scheduledNext !== next) {
+      next.play();
+      return;
+    }
+    this._scheduledNext = null;
+    this._scheduledFor = null;
+    // Its scheduled start is now just the track playing on.
+    next.takeOverScheduledStart();
+    // It already finished (its end notice came first, while it wasn't
+    // current yet): end it now rather than sit silent.
+    if (this._scheduledEndedEarly === next) {
+      this._scheduledEndedEarly = null;
+      queueMicrotask(() => this.onTrackEnded(next));
+      return;
+    }
+    // Ask for its own next transition now: a track that started early may
+    // have spent its lookahead notice while it was still incoming.
+    queueMicrotask(() => {
+      if (this._currentTrack === next && this.isPlaying) this._tryScheduleGapless(next);
+    });
+    this.onDebug(`gapless handoff to ${next.key} (${next.machineState})`);
+    next.startProgressLoop();
+  }
+
+  /** A track became ready to start (or its lookahead was reached). */
+  private _trackLoaded(track: Track): void {
+    const s = this._status;
+    if (s === 'ended') return;
+    if (s === 'playing') {
+      // The current track's own notice: its end may have become exact.
+      if (track === this._current) this._rescheduleGapless(track);
+      else this._tryScheduleGapless(this._current);
+    }
+    this._preloadAhead(this._current);
+  }
+
+  /** Entries were added, removed or reordered; `current` is current now. */
+  private _listChanged(current: Track | null): void {
+    this._current = current;
+    if (this._tracks.length === 0) this._status = 'idle';
+    // Something follows the current entry again: no longer at the end.
+    else if (this._status === 'ended' && current && this._nextOf(current)) {
+      this._status = 'paused';
+    }
+  }
+
+  private _updateMetadata(): void {
+    if (this._current) updateMediaSessionMetadata(this._current.metadata);
   }
 
   // --------------------------------------------------------------------------
@@ -941,7 +984,7 @@ export class Queue implements TrackQueueRef {
     const nextChanged = newNext !== prevNext;
     if (nextChanged) this._cancelScheduledGapless();
 
-    this._actor.send({ type: 'LIST_CHANGED', current });
+    this._transition(() => this._listChanged(current));
     this.onDebug(
       `_applyOrder: ${next.length} tracks, current=${current?.key ?? null} nextChanged=${nextChanged}`
     );
@@ -1021,10 +1064,8 @@ export class Queue implements TrackQueueRef {
     for (const listener of this._changeListeners) listener(change);
   }
 
-  /** A Track, or a StreamTrack in STREAMING mode. */
   private _newTrack(opts: ConstructorParameters<typeof Track>[0]): Track {
-    if (this.playbackMethod !== 'STREAMING') return new Track(opts);
-    return new StreamTrack({ ...opts, streaming: this._streamingOptions });
+    return new Track({ ...opts, streaming: this._streamingOptions });
   }
 
   private _createTrack(e: Entry): Track {
@@ -1032,7 +1073,6 @@ export class Queue implements TrackQueueRef {
       trackUrl: e.url,
       queue: this,
       key: e.key,
-      skipHEAD: e.skipHEAD,
       metadata: e.metadata ?? {},
       start: e.start,
       end: e.end,
@@ -1101,7 +1141,7 @@ export class Queue implements TrackQueueRef {
   }
 
   private get _currentTrack(): Track | undefined {
-    return this._actor.getSnapshot().context.current ?? undefined;
+    return this._current ?? undefined;
   }
 
   /** The current track and the next preloadNumTracks in play order. */
@@ -1140,38 +1180,14 @@ export class Queue implements TrackQueueRef {
     if (!from) return;
     const cur = from;
 
-    // A next entry that will fade in by streaming (not decoded yet) starts
-    // buffering its clip start now, not when the fade is scheduled: on a slow
-    // link that is the difference between a fade and seconds of silence.
-    // Before the bandwidth gate below, as it is what a slow link needs first.
-    if (cur.isPlaying) this._primeStreamingFadeAfter(cur);
-
-    // Bandwidth-contention gate: while the current track is playing via HTML5
-    // and its own Web Audio buffer is still being fetched+decoded, holding
-    // off on every next-track preload prevents two concurrent large MP3
-    // downloads from delaying the current track's crossover (and therefore
-    // the moment from which all future gapless transitions are
-    // sample-accurate). When the current track's BUFFER_READY fires,
-    // notifyBufferReady → TRACK_LOADED → preloadAhead re-runs, this gate
-    // is no longer engaged, and next-track fetches proceed sequentially
-    // as buffers complete.
-    //
-    // This lives here (not in the queue machine) because preloadAhead is
-    // invoked as a transition action from ~7 different events, and the
-    // gate's data source — the current track's machine state — isn't
-    // owned by the queue machine. Pushing the check into every caller
-    // would just duplicate the same read.
-    //
-    // STREAMING: held until the current track is audible with a few seconds
-    // decoded ahead (startupSettled; it calls onPreloadReady then, which
-    // re-runs this). Before that, the next track's first requests would
-    // compete with the start the listener is waiting for.
-    if (
-      cur.isPlaying &&
-      ((cur.playbackType === 'HTML5' && cur.webAudioLoadingState === 'LOADING') ||
-        (this.playbackMethod === 'STREAMING' && !cur.startupSettled))
-    ) {
-      this.onDebug(`_preloadAhead(${cur.key}): deferring all — current track buffer still loading`);
+    // Held until the current track is audible with a few seconds decoded
+    // ahead (startupSettled; it calls onPreloadReady then, which re-runs
+    // this). Before that, the next track's first requests would compete with
+    // the start the listener is waiting for. This lives here (not in the
+    // queue machine) because preloadAhead runs from many transitions, and
+    // the gate's data source is the track, not the machine.
+    if (cur.isPlaying && !cur.startupSettled) {
+      this.onDebug(`_preloadAhead(${cur.key}): deferring all — current track still starting`);
       return;
     }
 
@@ -1198,13 +1214,19 @@ export class Queue implements TrackQueueRef {
         );
         return;
       }
+      // On an <audio> element: it can't be made ready to start on the
+      // clock, so it doesn't hold up the tracks after it. A fallen-back one
+      // starts buffering (once); in HTML5_ONLY this does nothing.
+      if (t.playbackType === 'HTML5') {
+        t.preload();
+        continue;
+      }
       if (!t.isBufferLoaded) {
         this.onDebug(`_preloadAhead: starting preload for track ${t.key}`);
         t.preload();
         return;
-      } else {
-        this.onDebug(`_preloadAhead: track ${t.key} already loaded`);
       }
+      this.onDebug(`_preloadAhead: track ${t.key} already loaded`);
     }
   }
 
@@ -1213,13 +1235,8 @@ export class Queue implements TrackQueueRef {
     if (track === null) return;
     track.cancelGaplessStart();
     this.onDebug(`_cancelScheduledGapless: cancelled track ${track.key}`);
-    // Cancel any HTML5 gain mute that was scheduled on the current track,
-    // but only if it's still in HTML5 state. After crossover the gain node
-    // is managed by the crossfade ramp — cancelScheduledValues would wipe it.
-    const cur = this._currentTrack;
-    if (cur && cur.playbackType === 'HTML5') cur.cancelHtml5Mute();
     // A crossfade's fade-out on the current track goes with it.
-    cur?.cancelFadeOut();
+    this._currentTrack?.cancelFadeOut();
     this._scheduledNext = null;
     this._scheduledFor = null;
     this._scheduledEndedEarly = null;
@@ -1241,10 +1258,10 @@ export class Queue implements TrackQueueRef {
         endTime !== null &&
         Math.abs(endTime - was.endTime) < 0.002 &&
         current.playbackType === was.type;
-      // A fade under way survives the end time firming up (a streaming track
-      // crossing over to Web Audio, an HTML5 estimate drifting): restarting
-      // the incoming track would be far worse than a fade a little off. A
-      // seek moves the end time much further and still reschedules.
+      // A fade under way survives the end time firming up (the true end
+      // becoming known): restarting the incoming track would be far worse
+      // than a fade a little off. A seek moves the end time much further and
+      // still reschedules.
       const ctx = getAudioContext();
       const fading = !!ctx && was.want > 0 && was.start <= ctx.currentTime;
       const close = endTime !== null && Math.abs(endTime - was.endTime) < FADE_DRIFT_SEC;
@@ -1257,60 +1274,30 @@ export class Queue implements TrackQueueRef {
     this._tryScheduleGapless(current);
   }
 
+  /**
+   * Schedule the next track to start (gapless, or fading in) at the current
+   * one's end, on the AudioContext clock. Only when the current track's end
+   * is exact and the next track is ready to start at once; otherwise the
+   * queue moves on when the current track ends (an <audio> element's end is
+   * only an estimate, and starting against one is how overlaps happen).
+   * Called again whenever either side changes (ready, seek, end moved).
+   */
   private _tryScheduleGapless(current: Track | null | undefined): void {
     const ctx = getAudioContext();
     if (!ctx || this.playbackMethod === 'HTML5_ONLY' || !current) return;
 
     const next = this._scheduleTargetOf(current);
     if (!next || this._scheduledNext === next || !current.isPlaying) return;
-
-    // A crossfade doesn't need sample accuracy, so either side may still be
-    // streaming over HTML5 (see _crossfadeWindow). A gapless start does:
-    // both tracks must be decoded.
-    const want = next.crossfadeIn ?? this._crossfade;
-    const mayFade = want > 0 && this._canFadeOut(current);
-    if (!mayFade && (!current.isBufferLoaded || !next.isBufferLoaded)) return;
+    if (!next.isBufferLoaded) return;
 
     const endTime = this._computeTrackEndTime(current);
-    if (endTime === null) return;
+    if (endTime === null || endTime < ctx.currentTime + 0.01) return;
 
-    if (endTime < ctx.currentTime + 0.01) return;
-
-    // Wait until the transition is near when either side is on HTML5: an
-    // HTML5 end time is a prediction that drifts, and an incoming track not
-    // decoded yet would start streaming from a long timer (and compete with
-    // its own decode, which may well finish meanwhile and do better).
-    const timeUntilEnd = endTime - ctx.currentTime;
-    // Wall-clock seconds, as the track's lookahead is (see Track); the slack
-    // absorbs rounding and estimate jitter at the boundary.
-    const horizon = MAX_SCHEDULE_LOOKAHEAD + (mayFade ? want : 0) + HORIZON_SLACK_SEC;
-    const nearOnly = current.playbackType === 'HTML5' || !next.isBufferLoaded;
-    if (nearOnly && timeUntilEnd > horizon) {
+    const want = next.crossfadeIn ?? this._crossfade;
+    const { start, fade } = this._crossfadeWindow(current, next, endTime, ctx.currentTime);
+    if (!next.scheduleGaplessStart(start, fade)) {
       this.onDebug(
-        `_tryScheduleGapless: deferring — ${current.key} has ${timeUntilEnd.toFixed(1)}s remaining (max lookahead=${horizon}s)`
-      );
-      // The track's lookahead notice may already be spent (a fade shortened
-      // after it, say), so come back when the transition is near.
-      this._retryScheduleIn(timeUntilEnd - horizon + 0.1, current);
-      return;
-    }
-
-    const win = mayFade
-      ? this._crossfadeWindow(current, next, endTime, ctx.currentTime)
-      : { start: endTime, fade: 0 };
-    const { start, fade } = win;
-    if (fade === 0 && (!current.isBufferLoaded || !next.isBufferLoaded)) return;
-
-    // Decoded: start sample-accurately on the AudioContext clock. Not yet
-    // (only when fading): stream it in over HTML5 from a timer.
-    const how = next.isBufferLoaded ? 'webaudio' : 'html5';
-    const ok =
-      how === 'webaudio'
-        ? next.scheduleGaplessStart(start, fade)
-        : next.scheduleHtml5Start(start, fade);
-    if (!ok) {
-      this.onDebug(
-        `_tryScheduleGapless: track ${next.key} rejected a ${how} start (state=${next.machineState})`
+        `_tryScheduleGapless: track ${next.key} rejected a start (state=${next.machineState})`
       );
       return;
     }
@@ -1319,71 +1306,20 @@ export class Queue implements TrackQueueRef {
         `join ${current.key} → ${next.key} is not gapless: a file without a LAME tag can't be trimmed exactly`
       );
     }
-    if (fade > 0) {
-      current.scheduleFadeOut(start, fade);
-    } else if (current.playbackType === 'HTML5') {
-      // Scheduling from an HTML5-clock prediction: mute the HTML5 gain at
-      // endTime so a stalled/late element is silenced rather than
-      // overlapping the next track.
-      current.scheduleHtml5Mute(endTime);
-    }
+    if (fade > 0) current.scheduleFadeOut(start, fade);
     this.onDebug(
-      `_tryScheduleGapless: scheduled track ${next.key} (${how}) at ${start.toFixed(3)} endTime=${endTime.toFixed(3)} (in ${(start - ctx.currentTime).toFixed(1)}s) crossfade=${fade.toFixed(2)}s curPlaybackType=${current.playbackType}`
+      `_tryScheduleGapless: scheduled track ${next.key} at ${start.toFixed(3)} endTime=${endTime.toFixed(3)} (in ${(start - ctx.currentTime).toFixed(1)}s) crossfade=${fade.toFixed(2)}s`
     );
     this._scheduledNext = next;
     this._scheduledFor = { endTime, start, type: current.playbackType, want };
-    // A track that fades in starts early, so once it is scheduled it is all
-    // but current: buffer what fades in after it now, or that fade gets only
-    // its clip length minus the fade of lead. Only for a fade, as the window
-    // only reaches that far then (_unloadOutsideWindow): a gapless start is
-    // scheduled minutes ahead, and this would start a download only to drop it.
-    if (fade > 0) this._primeStreamingFadeAfter(next);
-  }
-
-  private _retryScheduleIn(seconds: number, current: Track): void {
-    if (this._retryTimer !== null) clearTimeout(this._retryTimer);
-    this._retryTimer = null;
-    // A delay timers can't hold (setTimeout turns one past 2^31-1 ms, or not
-    // finite, into an immediate call, which would retry in a busy loop).
-    if (!isFinite(seconds) || seconds * 1000 > MAX_TIMER_MS) return;
-    this._retryTimer = setTimeout(() => {
-      this._retryTimer = null;
-      if (this._currentTrack === current && this.isPlaying && !this._scheduledNext) {
-        this._tryScheduleGapless(current);
-      }
-    }, seconds * 1000);
-  }
-
-  /**
-   * If the entry after `track` will fade in by streaming (not decoded yet),
-   * start its element buffering from the clip start now.
-   */
-  private _primeStreamingFadeAfter(track: Track): void {
-    // Buffering ahead is preloading: not when it's switched off (and the
-    // window would release the element straight away, restarting it next
-    // pass). The scheduled start still primes it when the fade is near.
-    if (this._preloadNumTracks < 1) return;
-    const next = this._scheduleTargetOf(track);
-    if (
-      next &&
-      !next.isBufferLoaded &&
-      (next.crossfadeIn ?? this._crossfade) > 0 &&
-      (track.playbackType === 'WEBAUDIO' || track.canFadeHtml5)
-    ) {
-      next.primeHtml5();
-    }
-  }
-
-  /** Whether `track` can fade out: on Web Audio, or streaming through the AudioContext. */
-  private _canFadeOut(track: Track): boolean {
-    return track.playbackType === 'WEBAUDIO' || track.canFadeHtml5;
   }
 
   /**
    * When `next` starts and how long it fades in, for a transition ending at
    * `endTime`: `fade` seconds early, cut to fit both tracks (where their
    * length is known) and the time left, and dropped (a gapless start at
-   * endTime) when too little is left.
+   * endTime) when too little is left. Only a track on the AudioContext can
+   * fade out.
    */
   private _crossfadeWindow(
     current: Track,
@@ -1393,7 +1329,7 @@ export class Queue implements TrackQueueRef {
   ): { start: number; fade: number } {
     const gapless = { start: endTime, fade: 0 };
     const want = next.crossfadeIn ?? this._crossfade;
-    if (want <= 0 || !this._canFadeOut(current)) return gapless;
+    if (want <= 0 || current.playbackType !== 'WEBAUDIO') return gapless;
     const rate = this._playbackRate;
     // At most half of the incoming entry overlaps, so it still plays after
     // the handoff (one that ended first would leave the queue nothing to play).
@@ -1404,29 +1340,13 @@ export class Queue implements TrackQueueRef {
     return fade >= MIN_CROSSFADE_SEC ? { start, fade } : gapless;
   }
 
+  /** The AudioContext time `track` ends, if it is exact and still ahead. */
   private _computeTrackEndTime(track: Track): number | null {
     const ctx = getAudioContext();
-    if (!ctx) return null;
-    // A streaming track waiting for audio has no end to schedule against yet.
-    if (track.endTimePending) return null;
-
-    // Web Audio playback: derive the end time from the source node's live
-    // playback anchor. For an uninterrupted gapless chain this equals
-    // scheduledStart + duration exactly, but unlike that formula it remains
-    // correct after a pause/resume re-anchors the source at a later context
-    // time. (Using the stale scheduled start here is how the next track got
-    // scheduled mid-track, with both tracks audible simultaneously.)
-    const anchoredEnd = track.playbackEndContextTime;
-    if (anchoredEnd !== null) {
-      return anchoredEnd > ctx.currentTime ? anchoredEnd : null;
-    }
-
-    const duration = track.duration;
-    // NaN (not loaded) or Infinity (a live stream): no end to schedule against.
-    if (!isFinite(duration)) return null;
-    const remaining = (duration - track.currentTime) / this._playbackRate;
-    if (remaining <= 0) return null;
-    return ctx.currentTime + remaining;
+    // Waiting for audio: no end to schedule against yet.
+    if (!ctx || track.endTimePending) return null;
+    const end = track.playbackEndContextTime;
+    return end !== null && end > ctx.currentTime ? end : null;
   }
 
   private _startMediaSessionAnchor(): void {

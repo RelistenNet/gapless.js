@@ -3,8 +3,7 @@ import { toClipRanges, fromTimeRanges } from '../../src/utils/ranges';
 import { Queue } from '../../src/Queue';
 import { Track } from '../../src/Track';
 import type { TrackQueueRef } from '../../src/Track';
-import { StreamTrack } from '../../src/StreamTrack';
-import { MockAudioBuffer } from '../setup';
+import { playersFor } from '../fakeStreaming';
 
 vi.mock('../../src/streaming/decoders', async (orig) => ({
   ...(await orig<typeof import('../../src/streaming/decoders')>()),
@@ -56,14 +55,14 @@ function queueRef(): TrackQueueRef {
     onPlayBlocked: vi.fn(),
     onDebug: vi.fn(),
     volume: 1,
-    playbackMethod: 'HYBRID',
+    playbackMethod: 'HTML5_ONLY',
     playbackRate: 1,
     currentKey: null,
     indexOf: () => 0,
   };
 }
 
-describe('TrackInfo.buffered: HYBRID / HTML5', () => {
+describe('TrackInfo.buffered: <audio> element', () => {
   it("is the element's buffered ranges, clip-relative", () => {
     const t = new Track({ trackUrl: 'a.mp3', queue: queueRef(), start: 30, end: 90 });
     (t.audio as unknown as { buffered: unknown }).buffered = {
@@ -77,12 +76,6 @@ describe('TrackInfo.buffered: HYBRID / HTML5', () => {
     ]);
   });
 
-  it('is the whole clip once decoded into Web Audio', () => {
-    const t = new Track({ trackUrl: 'a.mp3', queue: queueRef(), start: 30, end: 90 });
-    t.audioBuffer = new MockAudioBuffer(300) as unknown as AudioBuffer;
-    expect(t.toInfo().buffered).toEqual([[0, 60]]);
-  });
-
   it('is empty before anything has loaded', () => {
     const t = new Track({ trackUrl: 'a.mp3', queue: queueRef() });
     expect(t.toInfo().buffered).toEqual([]);
@@ -93,40 +86,39 @@ describe('TrackInfo.buffered: STREAMING', () => {
   const SR = 44100;
   const SPF = 1152;
   const START_TRIM = 1105;
+  const TOTAL_FRAMES = 20000;
   /** File time where frame `f` starts. */
   const at = (f: number) => (f * SPF - START_TRIM) / SR;
 
+  /**
+   * A streaming track whose (fake) source has downloaded `source.count`
+   * frames, and whose player is at `player.now`, decoded to `player.decodedTo`.
+   */
   function streamTrack(
     source: { count: number; evictedBefore?: number; complete?: boolean },
-    engine: { now: number | null; decodedTo: number | null } | null,
+    player: { now: number | null; decodedTo: number | null } | null,
     clip: { start?: number; end?: number } = {}
   ) {
     const q = new Queue({ playbackMethod: 'STREAMING' });
     q.addTrack('a.mp3', clip);
-    const t = (q as unknown as { _tracks: StreamTrack[] })._tracks[0];
-    const totalFrames = 20000;
-    (t as unknown as { _source: unknown })._source = {
-      info: {
-        samplesPerFrame: SPF,
-        sampleRate: SR,
-        startTrim: START_TRIM,
-        endTrim: 0,
-        totalFrames,
-        totalSamples: totalFrames * SPF - START_TRIM,
-      },
-      index: { count: source.count },
-      evictedBefore: source.evictedBefore ?? 0,
-      complete: source.complete ?? false,
-    };
-    (t as unknown as { _engine: unknown })._engine = engine && {
-      currentFileTime: engine.now,
-      decodedToFileTime: engine.decodedTo,
-      positionExact: true,
-      stats: { decoder: null },
-    };
+    const t = (q as unknown as { _tracks: Track[] })._tracks[0];
+    t.preload();
+    const p = playersFor('a.mp3')[0];
+    const src = p.source;
+    src.info.samplesPerFrame = SPF;
+    src.info.sampleRate = SR;
+    src.info.startTrim = START_TRIM;
+    src.info.totalSamples = TOTAL_FRAMES * SPF - START_TRIM;
+    src.index.count = source.count;
+    src.evictedBefore = source.evictedBefore ?? 0;
+    src.complete = source.complete ?? false;
+    if (player) {
+      Object.defineProperty(p, 'currentFileTime', { get: () => player.now });
+      Object.defineProperty(p, 'decodedToFileTime', { get: () => player.decodedTo });
+    }
     return t;
   }
-  const duration = (20000 * SPF - START_TRIM) / SR;
+  const duration = (TOTAL_FRAMES * SPF - START_TRIM) / SR;
 
   it('covers what has downloaded, from the start', () => {
     const t = streamTrack({ count: 4000 }, { now: 10, decodedTo: 30 });
@@ -151,12 +143,12 @@ describe('TrackInfo.buffered: STREAMING', () => {
   });
 
   it('is the whole track once it has all downloaded', () => {
-    const t = streamTrack({ count: 20000, complete: true }, { now: 10, decodedTo: 30 });
+    const t = streamTrack({ count: TOTAL_FRAMES, complete: true }, { now: 10, decodedTo: 30 });
     expect(t.toInfo().buffered).toEqual([[0, duration]]);
   });
 
   it('is clip-relative and clipped to the clip', () => {
-    const t = streamTrack({ count: 20000, complete: true }, null, { start: 100, end: 160 });
+    const t = streamTrack({ count: TOTAL_FRAMES, complete: true }, null, { start: 100, end: 160 });
     expect(t.toInfo().buffered).toEqual([[0, 60]]);
   });
 

@@ -169,9 +169,6 @@ importers:
       mpg123-decoder:
         specifier: ^1.0.3
         version: 1.0.3
-      xstate:
-        specifier: ^5.33.4
-        version: 5.33.4
     devDependencies:
       '@playwright/test':
         specifier: ^1.65.1
@@ -2333,9 +2330,6 @@ packages:
       utf-8-validate:
         optional: true
 
-  xstate@5.33.4:
-    resolution: {integrity: sha512-eGNMu3BNqU0Z85P+ouYG5OCZqIABU+QsW6vUieFt9p9gOGs3C+BL10Exg7XdRPSXPQKlP6XoYpYf93r9VmW8mQ==}
-
   yaml@2.9.0:
     resolution: {integrity: sha512-2AvhNX3mb8zd6Zy7INTtSpl1F15HW6Wnqj0srWlkKLcpYl/gMIMJiyuGq2KeI2YFxUPjdlB+3Lc10seMLtL4cA==}
     engines: {node: '>= 14.6'}
@@ -3815,8 +3809,6 @@ snapshots:
   why-is-node-running@3.2.1: {}
 
   ws@8.21.3: {}
-
-  xstate@5.33.4: {}
 
   yaml@2.9.0:
     optional: true

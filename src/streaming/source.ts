@@ -16,7 +16,7 @@ import type { StreamInfo } from './mp3';
 import { RangeStream } from './RangeStream';
 import type { FetchStats } from './RangeStream';
 
-/** Why streaming can't play this file; the track falls back to HYBRID. */
+/** Why streaming can't play this file; the track falls back to an <audio> element. */
 export class StreamingUnsupportedError extends Error {
   constructor(message: string) {
     super(message);
@@ -189,8 +189,8 @@ export class TrackSource {
       try {
         v = await stream.read();
       } catch (e) {
-        // A network or CORS failure on the probe: let HYBRID try (the element
-        // can play without CORS; only its Web Audio side needs it).
+        // A network or CORS failure on the probe: let the <audio> element try (it
+        // plays without CORS).
         throw new StreamingUnsupportedError(`range probe failed: ${(e as Error).message}`);
       }
       if (stream.rangeSupported === false) {

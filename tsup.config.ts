@@ -9,6 +9,4 @@ export default defineConfig({
   clean: true,
   minify: true,
   dts: false,
-  // Mark xstate as external so consumers can share a single instance
-  external: ['xstate'],
 });
