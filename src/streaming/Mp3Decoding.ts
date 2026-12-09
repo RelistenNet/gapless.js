@@ -181,6 +181,15 @@ class Mp3Run implements PcmRun {
   }
 }
 
+/**
+ * The source's frame number for a run's next frame: the run numbers frames
+ * from its estimated landing, off by the correction found once the download
+ * reaches it (timeShift, whole frames).
+ */
+function sourceFrame(run: Mp3Run, samplesPerFrame: number): number {
+  return run.nextFrame + run.timeShift / samplesPerFrame;
+}
+
 export class Mp3Decoding implements PcmSource {
   readonly stats: PcmStats = { decoder: null, mainThreadMs: 0, decoderMs: 0 };
   /** Fetch stats of runs' own Range streams (seeks past the download). */
@@ -413,35 +422,51 @@ export class Mp3Decoding implements PcmSource {
       const lastFrame = lastFrameOf();
       eof = false;
       const frames: IndexedFrame[] = [];
+      // A run that streamed from an estimated landing goes back to the shared
+      // download once that reaches it: the download reads ahead, the run's own
+      // stream only fetches what the decoder asks for, a range at a time.
+      if (
+        run.mode === 'stream' &&
+        !run.landing &&
+        this.source.frame(sourceFrame(run, spf)) !== null
+      ) {
+        run.stream?.cancel();
+        run.stream = null;
+        splitter = null;
+        run.mode = 'cache';
+      }
       if (run.mode === 'cache') {
         const i = run.nextFrame;
+        // The source's frame number for the run's frame i (they differ by the
+        // landing correction after an estimated seek).
+        const at = sourceFrame(run, spf);
         if (i > lastFrame) {
           eof = true;
         } else {
           // Say where this reads from before waiting: the source evicts only
           // frames behind its readers, so a start past a full cache (a clip
           // deep into a long file) would otherwise wait for room forever.
-          this.source.setReadFrame(i, this);
-          await this.source.waitFor(i);
+          this.source.setReadFrame(at, this);
+          await this.source.waitFor(at);
           if (run.cancelled) return;
           const idx = this.source.index;
-          if (i >= idx.count) {
+          if (at >= idx.count) {
             if (this.source.error) throw this.source.error;
             if (this.source.complete) eof = true;
           } else {
-            const end = Math.min(idx.count, i + BATCH_FRAMES, lastFrame + 1);
-            for (let k = i; k < end; k++) {
-              const data = this.source.frame(k);
+            const n = Math.min(idx.count - at, BATCH_FRAMES, lastFrame + 1 - i);
+            for (let k = 0; k < n; k++) {
+              const data = this.source.frame(at + k);
               if (!data) {
                 // Evicted from the cache: fetch from its exact offset ourselves.
                 run.mode = 'stream';
-                run.streamFrom = idx.at(k);
+                run.streamFrom = idx.at(at + k);
                 break;
               }
-              frames.push({ offset: idx.at(k), data, index: k });
+              frames.push({ offset: idx.at(at + k), data, index: i + k });
             }
             run.nextFrame += frames.length;
-            this.source.setReadFrame(run.nextFrame, this);
+            this.source.setReadFrame(sourceFrame(run, spf), this);
           }
         }
       } else {
@@ -476,6 +501,10 @@ export class Mp3Decoding implements PcmSource {
           frames.push({ ...f, index: run.nextFrame++ });
         }
         this.stats.mainThreadMs += performance.now() - t0;
+        // Where this reads (estimated until the landing is corrected): the
+        // shared download's cache evicts behind it and reads ahead of it.
+        // Unreported, it counts as frame 0, and a full cache stops the download.
+        if (run.nextFrame >= 0) this.source.setReadFrame(sourceFrame(run, spf), this);
         if (bytes === null || run.nextFrame > lastFrame) eof = true;
       }
       if (frames.length) dec.decode(frames);

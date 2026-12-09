@@ -49,17 +49,22 @@ function assertCrossfade(seconds: number | undefined): void {
 }
 
 /**
- * Lazy singleton Blob URL for a 10-second silent WAV.
+ * Lazy singleton Blob URL for the media session anchor's sound: 10 seconds of
+ * a constant DC offset at -66 dBFS.
  * Chrome requires a media element with >= 5 s intrinsic duration to treat it
- * as a "controllable" media session. Generated once at first use; 8 kHz mono
- * 8-bit keeps it ~80 KB.
+ * as a "controllable" media session. Firefox gives media keys only to media
+ * that's audible: a sample louder than -72 dBFS (its AudibilityMonitor). Pure
+ * silence never is, so the offset sits just above that; speakers and DACs
+ * don't reproduce DC, so nothing is heard. 8 kHz mono 16-bit: ~160 KB.
+ * @internal Exported for tests.
  */
+export const ANCHOR_LEVEL = 16 / 32768; // -66 dBFS
 let _silentWavUrl: string | null = null;
-function getSilentWavUrl(): string {
-  if (_silentWavUrl) return _silentWavUrl;
+export function silentWav(): ArrayBuffer {
   const sampleRate = 8000;
   const numSamples = sampleRate * 10;
-  const fileSize = 44 + numSamples;
+  const dataBytes = numSamples * 2;
+  const fileSize = 44 + dataBytes;
   const buffer = new ArrayBuffer(fileSize);
   const view = new DataView(buffer);
 
@@ -74,14 +79,18 @@ function getSilentWavUrl(): string {
   view.setUint16(20, 1, true); // PCM
   view.setUint16(22, 1, true); // mono
   view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate, true); // byte rate
-  view.setUint16(32, 1, true); // block align
-  view.setUint16(34, 8, true); // 8 bits per sample
+  view.setUint32(28, sampleRate * 2, true); // byte rate
+  view.setUint16(32, 2, true); // block align
+  view.setUint16(34, 16, true); // 16 bits per sample
   writeStr(36, 'data');
-  view.setUint32(40, numSamples, true);
-  new Uint8Array(buffer, 44).fill(128); // 8-bit PCM silence = 128
+  view.setUint32(40, dataBytes, true);
+  const level = Math.round(ANCHOR_LEVEL * 32768);
+  for (let i = 0; i < numSamples; i++) view.setInt16(44 + i * 2, level, true);
+  return buffer;
+}
 
-  _silentWavUrl = URL.createObjectURL(new Blob([buffer], { type: 'audio/wav' }));
+function getSilentWavUrl(): string {
+  _silentWavUrl ??= URL.createObjectURL(new Blob([silentWav()], { type: 'audio/wav' }));
   return _silentWavUrl;
 }
 
