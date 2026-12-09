@@ -15,6 +15,7 @@ vi.mock('../../src/streaming/decoders', () => {
     pending = 0;
     decode(frames: IndexedFrame[]): void {
       for (const f of frames) {
+        (globalThis as { __offsets?: number[] }).__offsets?.push(f.offset);
         const fill = (globalThis as { __fakeFill?: number }).__fakeFill;
         const ch = new Float32Array(1152).fill(fill ?? f.index);
         this.onOutput({ rawStart: f.index * 1152, channels: [ch, ch.slice()] });
@@ -46,7 +47,11 @@ function frame(fill: number): Uint8Array {
   return f;
 }
 
-function mp3(n: number): Uint8Array {
+/** `toc`: the Xing TOC's 100 entries (default: linear, right for this CBR file). */
+function mp3(
+  n: number,
+  toc: (i: number) => number = (i) => Math.floor((i / 100) * 256)
+): Uint8Array {
   const x = frame(0);
   let p = 36;
   x.set([0x58, 0x69, 0x6e, 0x67, 0, 0, 0, 0x0f], p);
@@ -55,7 +60,7 @@ function mp3(n: number): Uint8Array {
   x.set(u32(n), p);
   x.set(u32(417 * (n + 1)), p + 4);
   x.set(
-    Array.from({ length: 100 }, (_, i) => Math.floor((i / 100) * 256)),
+    Array.from({ length: 100 }, (_, i) => toc(i)),
     p + 8
   );
   p += 112;
@@ -563,4 +568,60 @@ describe('StreamingTrack', () => {
     await playOut(c, () => events.some((e) => e.startsWith('error:')));
     expect(events.some((e) => e.startsWith('error:'))).toBe(true);
   });
+
+  it('a run started past the download by estimate moves to the shared download once it gets there', async () => {
+    // A clip deep into a long file starts from a TOC estimate, on its own Range
+    // stream, which fetches only what the decoder asks for. The shared download
+    // must keep going (the run's read position lets the cache evict behind it,
+    // or a full cache stops it), and once it reaches the run the run reads from
+    // it: it reads ahead, so playing doesn't wait on a request per range.
+    const file = mp3(20000);
+    serve(file);
+    const fetches = (globalThis.fetch as ReturnType<typeof vi.fn>).mock;
+    /** Requests made by the run's own stream (64 KB / 256 KB ranges past the landing). */
+    const runRequests = () =>
+      fetches.calls.filter(([, init]) => {
+        const m = /bytes=(\d+)-(\d+)/.exec(
+          (init as RequestInit & { headers: Record<string, string> }).headers.Range
+        )!;
+        const size = +m[2] - +m[1] + 1;
+        return +m[1] >= 14000 * 417 && (size === 64 * 1024 || size === 256 * 1024);
+      }).length;
+    const { c, t, src } = setup(file, { cacheBytes: 200 * 417 });
+    await t.prepare((15000 * 1152) / 44100, null);
+    t.play(null);
+    await vi.waitFor(() => expect(runRequests()).toBeGreaterThan(0), { timeout: 3000 });
+    await vi.waitFor(() => expect(src.downloadedTo).toBeGreaterThan(15000 * 417), {
+      timeout: 5000,
+    });
+    // Play on: the run now reads frames the shared download fetched, with no
+    // requests of its own.
+    await playOut(c, () => nodes(c).length >= 10);
+    const after = runRequests();
+    await playOut(c, () => nodes(c).length >= 40);
+    expect(runRequests()).toBe(after);
+    expect(src.downloadedTo).toBeGreaterThan(15100 * 417);
+  });
+
+  it('moving to the shared download after a corrected landing skips and repeats no frame', async () => {
+    // A TOC that's off (as a VBR file's is): the estimate lands on the wrong
+    // frame number, corrected once the download gets there. The frames the
+    // decoder gets must run on, byte after byte, across the move.
+    const file = mp3(20000, (i) => Math.min(255, Math.floor((i / 100) ** 1.3 * 256)));
+    serve(file);
+    const offsets: number[] = [];
+    (globalThis as { __offsets?: number[] }).__offsets = offsets;
+    const { c, t, src } = setup(file, { cacheBytes: 200 * 417 });
+    await t.prepare((15000 * 1152) / 44100, null);
+    t.play(null);
+    await vi.waitFor(() => expect(src.downloadedTo).toBeGreaterThan(14500 * 417), {
+      timeout: 5000,
+    });
+    await playOut(c, () => nodes(c).length >= 40);
+    delete (globalThis as { __offsets?: number[] }).__offsets;
+    // The TOC put it at frame 15000; it really landed well before.
+    expect(offsets[0]).toBeLessThan(14500 * 417);
+    expect(offsets.length).toBeGreaterThan(200);
+    for (let k = 1; k < offsets.length; k++) expect(offsets[k] - offsets[k - 1]).toBe(417);
+  }, 15000);
 });
