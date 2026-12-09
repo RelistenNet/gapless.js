@@ -1,9 +1,24 @@
 import { describe, it, expect } from 'vitest';
-import { Queue } from '../../src/Queue';
+import { Queue, silentWav, ANCHOR_LEVEL } from '../../src/Queue';
 import { mockFetchSuccess, MockAudioElement, advanceTime } from '../setup';
 import { playersFor } from '../fakeStreaming';
 
 describe('media key support via silent anchor element', () => {
+  it('plays a sound Firefox counts as audible (above -72 dBFS) that no one hears (DC, at -66 dBFS)', () => {
+    const wav = new DataView(silentWav());
+    expect(wav.getUint16(34, true)).toBe(16); // 16-bit PCM
+    const rate = wav.getUint32(24, true);
+    const samples = wav.getUint32(40, true) / 2;
+    expect(samples / rate).toBeGreaterThanOrEqual(5); // Chrome: >= 5 s
+    const firefoxThreshold = 10 ** (-72 / 20);
+    for (let i = 0; i < samples; i += 997) {
+      const v = wav.getInt16(44 + i * 2, true) / 32768;
+      expect(v).toBe(ANCHOR_LEVEL);
+      expect(Math.abs(v)).toBeGreaterThan(firefoxThreshold);
+    }
+    expect(20 * Math.log10(ANCHOR_LEVEL)).toBeLessThan(-60);
+  });
+
   it('creates a silent looping audio element when playback starts', async () => {
     mockFetchSuccess();
     const q = new Queue({ tracks: ['a.mp3', 'b.mp3'] });
