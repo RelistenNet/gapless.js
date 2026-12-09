@@ -7,8 +7,8 @@
 // offset), and its bytes are kept in a capped cache, so playback reads frames
 // from memory and a seek into the downloaded part is exact and needs no
 // network. Frames evicted from the cache (only in files bigger than the cap)
-// are fetched again by exact offset. A seek past the download falls back to
-// the Xing TOC and its own Range request (see StreamingTrack).
+// are fetched again by exact offset. A start past the download waits for it
+// to get there: every position is exact.
 // ---------------------------------------------------------------------------
 
 import { FrameSplitter, findFrameSync, id3v2Size, parseStreamStart } from './mp3';

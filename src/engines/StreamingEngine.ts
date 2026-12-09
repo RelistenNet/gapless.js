@@ -153,9 +153,8 @@ export class StreamingEngine implements PlaybackEngine {
     const done = () => {
       if (this._preparing === gen) this._preparing = null;
     };
-    // Not about to play (preloading): wait for the download rather than
-    // estimate a clip start from the TOC, so the join into it is exact.
-    return player.prepare(at, t.clipEnd, { exact: !this._playing }).then(
+    // A start past the download waits for it to get there (exact, always).
+    return player.prepare(at, t.clipEnd).then(
       () => {
         done();
         if (gen !== this._gen || this._dead) return;
@@ -397,8 +396,7 @@ export class StreamingEngine implements PlaybackEngine {
   /**
    * What can play without waiting: the downloaded frames still in the cache
    * (evicted ones drop out; the whole file once it is all here), plus what
-   * the current run has decoded ahead of the position. A seek past the
-   * download streams from there by itself, leaving a hole before it.
+   * the current run has decoded ahead of the position.
    */
   get buffered(): TimeRange[] {
     const src = this._source;
@@ -429,7 +427,7 @@ export class StreamingEngine implements PlaybackEngine {
     return {
       active: true,
       buffering: this.buffering,
-      positionExact: this._player?.positionExact ?? true,
+      positionExact: true,
       gaplessExact: this.gaplessExact,
       decoder: this._player?.stats.decoder ?? null,
     };

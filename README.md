@@ -224,7 +224,7 @@ Pass `start` and/or `end` (seconds into the file) to play only part of a file. E
 player.addTrack('https://example.com/set.mp3', { start: 754.2, end: 1131.8 });
 ```
 
-Times the queue reports and accepts (`currentTime`, `duration`, `seek`) are relative to the clip, so a clip behaves like a short track. Consecutive clips, from the same file or from different files, join gaplessly: a clip starts downloading at `start` and stops exactly at `end`. Clips of the same file share one download. On an `<audio>` element (`HTML5_ONLY`, or a file that can't be streamed) a clip is stopped by polling and can run a little past `end` (up to ~250 ms in a background tab). `setEntries` and `restore` rebuild an entry whose `url`, `start` or `end` changed, except the playing one, which keeps playing what it was.
+Times the queue reports and accepts (`currentTime`, `duration`, `seek`) are relative to the clip, so a clip behaves like a short track. Consecutive clips, from the same file or from different files, join gaplessly: a clip starts exactly at `start` and stops exactly at `end`. A file downloads in order from its beginning (that's how every frame's place, and so every position, is known exactly), so a clip or seek deep into a long file starts once the download gets there; playback doesn't wait for the whole file. Clips of the same file share one download. On an `<audio>` element (`HTML5_ONLY`, or a file that can't be streamed) a clip is stopped by polling and can run a little past `end` (up to ~250 ms in a background tab). `setEntries` and `restore` rebuild an entry whose `url`, `start` or `end` changed, except the playing one, which keeps playing what it was.
 
 #### Crossfades
 

@@ -717,8 +717,8 @@ export class Queue implements TrackQueueRef {
       (track.playbackType !== 'WEBAUDIO' || !track.hasScheduledStart)
     ) {
       // The incoming track can't keep its start (it fell back): schedule
-      // again. Any other change to its end (a landing corrected, its length
-      // becoming known) leaves its start, which may already be audible, alone.
+      // again. Any other change to its end (its length becoming known)
+      // leaves its start, which may already be audible, alone.
       this._cancelScheduledGapless();
       if (this.isPlaying) this._tryScheduleGapless(this._currentTrack);
     }

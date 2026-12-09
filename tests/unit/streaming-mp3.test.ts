@@ -5,8 +5,6 @@ import {
   id3v2Size,
   parseXing,
   parseStreamStart,
-  tocByteFor,
-  tocFractionAt,
   FrameSplitter,
   MP3_DECODER_DELAY,
 } from '../../src/streaming/mp3';
@@ -196,29 +194,6 @@ describe('Xing / LAME', () => {
     expect(info.startTrim).toBe(MP3_DECODER_DELAY);
     expect(info.endTrim).toBe(0);
     expect(info.totalSamples).toBeNull();
-  });
-});
-
-describe('TOC seek math', () => {
-  const toc = Uint8Array.from([
-    0,
-    3,
-    5,
-    8,
-    ...Array.from({ length: 96 }, (_, i) => 10 + Math.floor(i * 2.5)),
-  ]);
-  it('tocFractionAt inverts tocByteFor', () => {
-    for (const f of [0, 0.004, 0.013, 0.25, 0.5, 0.731, 0.99, 1]) {
-      const b = tocByteFor(toc, 1_000_000, f);
-      expect(tocFractionAt(toc, 1_000_000, b)).toBeCloseTo(f, 4);
-    }
-  });
-
-  it('centers truncated entries (+0.5/256) except the first', () => {
-    const lin = Uint8Array.from(linearToc);
-    expect(tocByteFor(lin, 25600, 0)).toBe(0);
-    expect(tocByteFor(lin, 25600, 0.5, false)).toBe(128 * 100);
-    expect(tocByteFor(lin, 25600, 0.5, true)).toBe(128.5 * 100);
   });
 });
 

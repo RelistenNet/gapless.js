@@ -392,29 +392,11 @@ describe('planStart / expectedOutput', () => {
     },
   } as unknown as StreamInfo;
 
-  it('reads from the cache (exact) within the download or just past it', () => {
-    const p = planStart(info, 10, { count: 1000, downloadedTo: 400_000, complete: false });
-    expect(p.mode).toBe('cache');
-    if (p.mode === 'cache')
-      expect(p.frame).toBe(Math.floor((441000 + 1105) / 1152) - SEEK_PREROLL_FRAMES);
-    expect(planStart(info, 0, { count: 0, downloadedTo: 0, complete: false })).toEqual({
-      mode: 'cache',
-      frame: 0,
-      keepFrom: 1105,
-    });
-    // ~20 s ahead of a download at 400 KB: within SEEK_WAIT_BYTES → wait for it.
-    expect(planStart(info, 40, { count: 1000, downloadedTo: 900_000, complete: false }).mode).toBe(
-      'cache'
+  it('plans from the in-order download, wherever the start is', () => {
+    expect(planStart(info, 10).frame).toBe(
+      Math.floor((441000 + 1105) / 1152) - SEEK_PREROLL_FRAMES
     );
-  });
-
-  it('estimates with the TOC far past the download', () => {
-    const p = planStart(info, 300, { count: 1000, downloadedTo: 400_000, complete: false });
-    expect(p.mode).toBe('estimate');
-    // Once the whole file is downloaded, every seek is exact.
-    expect(planStart(info, 300, { count: 20411, downloadedTo: 12e6, complete: true }).mode).toBe(
-      'cache'
-    );
+    expect(planStart(info, 0)).toEqual({ frame: 0, keepFrom: 1105 });
   });
 
   it('expects ceil(samples × rate ratio) output samples, clipped', () => {

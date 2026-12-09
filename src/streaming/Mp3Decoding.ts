@@ -7,9 +7,10 @@
 //     → gapless trim (LAME delay/padding) → resampler (file → context rate)
 //     → PCM, taken by the player as it schedules it.
 //
-// A run reads frames from the shared download ('cache'), or, for a seek past
-// it, from its own Range stream ('stream'), landing on a TOC estimate that is
-// corrected once the download reaches that byte.
+// A run reads frames from the shared download ('cache'): a start past it
+// waits for it to get there, so every frame's place is known and every
+// position exact. Frames evicted from the cache (only in files bigger than
+// the cap) it fetches again from their exact offsets ('stream').
 // ---------------------------------------------------------------------------
 
 import { FrameSplitter, MP3_DECODER_DELAY } from './mp3';
@@ -19,7 +20,7 @@ import type { FetchStats } from './RangeStream';
 import { createDecoder, webCodecsSupportsMp3Cached } from './decoders';
 import type { DecoderKind, FrameDecoder, DecodedPcm, IndexedFrame } from './decoders';
 import { RESAMPLER_HALF, StreamResampler } from './resampler';
-import { keepSlice, TailHoldback, estimateLanding, planStart, rawAt, rawEnd } from './timeline';
+import { keepSlice, TailHoldback, planStart, rawAt, rawEnd } from './timeline';
 import type { TrackSource } from './source';
 import type { PcmRun, PcmRunHooks, PcmSource, PcmStats } from './pcm';
 
@@ -52,14 +53,12 @@ class Mp3Run implements PcmRun {
   keepFrom: number;
   /** One past the last raw sample played (a clip end), or Infinity. */
   keepTo: number;
-  /** The run's position is exact (frame indices known). */
-  exact: boolean;
   /** Reads frames from the source's cache ('cache') or its own Range stream ('stream'). */
   mode: 'cache' | 'stream';
   stream: RangeStream | null = null;
   streamFrom = 0;
   abort = new AbortController();
-  /** Next frame index to decode (-1: unknown until an estimated seek lands). */
+  /** Next frame index to decode. */
   nextFrame: number;
   /** Output not yet taken: pieces of planar PCM, in order. */
   pending: Float32Array[][] = [];
@@ -69,7 +68,7 @@ class Mp3Run implements PcmRun {
   inputDone = false;
   /** Output samples in total, once known (input done + flushed). */
   outTotal: number | null = null;
-  /** Output samples expected, from the frame count (exact runs). */
+  /** Output samples expected, from the frame count. */
   expectedOut: number | null = null;
   /**
    * Resampler grid: input is fed from feedFrom (≤ keepFrom, chosen so the
@@ -85,9 +84,6 @@ class Mp3Run implements PcmRun {
   resampler: StreamResampler;
   tail: TailHoldback;
   endTrim: number;
-  landing: { byte: number; frame: number } | null = null;
-  /** Correction (file-rate samples) to reported time, once the index shows where we really landed. */
-  timeShift = 0;
   wakeFn: (() => void) | null = null;
 
   constructor(
@@ -96,17 +92,14 @@ class Mp3Run implements PcmRun {
     readonly channels: number,
     keepFrom: number,
     keepTo: number,
-    exact: boolean,
     firstFrame: number,
-    mode: 'cache' | 'stream',
     resampler: StreamResampler,
     endTrim: number
   ) {
     this.keepFrom = keepFrom;
     this.keepTo = keepTo;
-    this.exact = exact;
     this.nextFrame = firstFrame;
-    this.mode = mode;
+    this.mode = 'cache';
     this.resampler = resampler;
     this.endTrim = endTrim;
     // Room for a decoder that flushes its 529-sample priming at the end (WebKit).
@@ -114,12 +107,6 @@ class Mp3Run implements PcmRun {
   }
 
   get startFileTime(): number {
-    this.owner.correctLanding(this);
-    const i = this.owner.info;
-    return (this.keepFrom + this.timeShift - i.startTrim) / i.sampleRate;
-  }
-
-  get placedFileTime(): number {
     const i = this.owner.info;
     return (this.keepFrom - i.startTrim) / i.sampleRate;
   }
@@ -181,18 +168,9 @@ class Mp3Run implements PcmRun {
   }
 }
 
-/**
- * The source's frame number for a run's next frame: the run numbers frames
- * from its estimated landing, off by the correction found once the download
- * reaches it (timeShift, whole frames).
- */
-function sourceFrame(run: Mp3Run, samplesPerFrame: number): number {
-  return run.nextFrame + run.timeShift / samplesPerFrame;
-}
-
 export class Mp3Decoding implements PcmSource {
   readonly stats: PcmStats = { decoder: null, mainThreadMs: 0, decoderMs: 0 };
-  /** Fetch stats of runs' own Range streams (seeks past the download). */
+  /** Fetch stats of runs' own Range streams (frames evicted from the cache). */
   readonly seekFetch: FetchStats = { bytes: 0, requests: 0, retries: 0 };
   private decoder: FrameDecoder | null = null;
   private decoderPromise: Promise<FrameDecoder> | null = null;
@@ -226,38 +204,29 @@ export class Mp3Decoding implements PcmSource {
   start(
     fileTime: number,
     endFileTime: number | null,
-    opts: { exact: boolean; preloadSec: number },
+    opts: { preloadSec: number },
     hooks: PcmRunHooks
   ): PcmRun {
     const info = this.info;
-    // exact: wait for the download rather than estimate from the TOC (a
-    // preloading track: it has time, and its join must be exact).
-    const plan = planStart(info, fileTime, {
-      count: this.source.index.count,
-      downloadedTo: this.source.downloadedTo,
-      complete: this.source.complete || opts.exact,
-    });
+    const plan = planStart(info, fileTime);
     const keepTo = endFileTime === null ? Infinity : rawAt(info, endFileTime);
     const resampler = new StreamResampler(info.sampleRate, this.rate, info.channels);
-    const cache = plan.mode === 'cache';
     const run = new Mp3Run(
       this,
       hooks,
       info.channels,
       plan.keepFrom,
       keepTo,
-      cache,
-      cache ? plan.frame : -1,
-      cache ? 'cache' : 'stream',
+      plan.frame,
       resampler,
       info.endTrim
     );
-    if (plan.mode === 'estimate') run.streamFrom = plan.byte;
     this.align(run);
-    run.expectedOut = run.exact ? this.expected(run) : null;
-    // Only the start downloads for now (a preloading track); play lifts it.
+    run.expectedOut = this.expected(run);
+    // Up to the start and a little past it for now (a preloading track); play
+    // lifts it. A start far into the file downloads everything before it.
     const need = Math.ceil(((opts.preloadSec + 3) * info.sampleRate) / info.samplesPerFrame);
-    this.source.allowUpTo(cache ? plan.frame + need : this.source.index.count, this);
+    this.source.allowUpTo(plan.frame + need, this);
     void this.pump(run).catch((e: unknown) => this.fail(run, e));
     return run;
   }
@@ -304,7 +273,7 @@ export class Mp3Decoding implements PcmSource {
     const history = L === M ? 0 : RESAMPLER_HALF;
     r.feedFrom = s + Math.max(0, Math.floor((r.keepFrom - history - s) / M)) * M;
     r.dropOut = Math.ceil(((r.keepFrom - r.feedFrom) * L) / M);
-    const clip = isFinite(r.keepTo) && r.keepTo + r.timeShift < rawEnd(info);
+    const clip = isFinite(r.keepTo) && r.keepTo < rawEnd(info);
     r.outLimit = clip ? Math.ceil(((r.keepTo - r.feedFrom) * L) / M) - r.dropOut : null;
   }
 
@@ -313,36 +282,10 @@ export class Mp3Decoding implements PcmSource {
     const info = this.source.info;
     if (!info) return null;
     if (r.outLimit !== null) return r.outLimit;
-    const end = rawEnd(info) - r.timeShift;
+    const end = rawEnd(info);
     if (!isFinite(end)) return null;
     const { L, M } = this.ratio();
     return Math.max(0, Math.ceil(((end - r.feedFrom) * L) / M) - r.dropOut);
-  }
-
-  /**
-   * After an estimated seek: once the index reaches the byte we landed on, we
-   * know which frame it really was. Correct the reported time (the audio is
-   * unaffected) and the end with it.
-   * @internal
-   */
-  correctLanding(r: Mp3Run): void {
-    if (!r.landing || this.source.index.nextOffset <= r.landing.byte) return;
-    const idx = this.source.index.find(r.landing.byte);
-    const landing = r.landing;
-    r.landing = null;
-    if (idx < 0) return;
-    const info = this.info;
-    r.timeShift = (idx - landing.frame) * info.samplesPerFrame;
-    r.exact = true;
-    // A clip end was taken in the estimated frame numbering: move it to where
-    // that time really is, so the clip (and the join after it) ends exactly.
-    if (isFinite(r.keepTo) && !r.inputDone) r.keepTo -= r.timeShift;
-    this.align(r);
-    r.expectedOut = this.expected(r);
-    this.debug(`streaming: landing corrected by ${(r.timeShift / info.sampleRate).toFixed(3)} s`);
-    queueMicrotask(() => {
-      if (!r.cancelled) r.hooks.onEndChanged();
-    });
   }
 
   // ---- Decoding ----------------------------------------------------------------
@@ -393,14 +336,11 @@ export class Mp3Decoding implements PcmSource {
     dec.onOutput = (pcm) => this.onPcm(run, pcm);
     dec.onError = (e) => this.fail(run, e);
     const spf = info.samplesPerFrame;
-    const debug = this.debug;
     // A clip that ends inside the file: decode just past its end, then stop.
-    // (keepTo can move: correctLanding re-aims it.)
-    const clipInside = () => run.keepTo + run.timeShift < rawEnd(info);
-    const lastFrameOf = () => (clipInside() ? Math.ceil(run.keepTo / spf) + 1 : Infinity);
+    const clipInside = run.keepTo < rawEnd(info);
+    const lastFrame = clipInside ? Math.ceil(run.keepTo / spf) + 1 : Infinity;
     let splitter: FrameSplitter | null = null;
     let lastYield = performance.now();
-    let eof = false;
     for (;;) {
       if (run.cancelled) return;
       // First, before anything can wait on the source: a wake-up that comes
@@ -418,18 +358,11 @@ export class Mp3Decoding implements PcmSource {
         run.wakeFn = null;
       }
       if (run.cancelled) return;
-      if (run.landing) this.correctLanding(run);
-      const lastFrame = lastFrameOf();
-      eof = false;
+      let eof = false;
       const frames: IndexedFrame[] = [];
-      // A run that streamed from an estimated landing goes back to the shared
-      // download once that reaches it: the download reads ahead, the run's own
-      // stream only fetches what the decoder asks for, a range at a time.
-      if (
-        run.mode === 'stream' &&
-        !run.landing &&
-        this.source.frame(sourceFrame(run, spf)) !== null
-      ) {
+      // Streaming frames evicted from the cache: back to the cache once it
+      // holds the next one (it reads ahead; the stream fetches on demand).
+      if (run.mode === 'stream' && this.source.frame(run.nextFrame) !== null) {
         run.stream?.cancel();
         run.stream = null;
         splitter = null;
@@ -437,36 +370,33 @@ export class Mp3Decoding implements PcmSource {
       }
       if (run.mode === 'cache') {
         const i = run.nextFrame;
-        // The source's frame number for the run's frame i (they differ by the
-        // landing correction after an estimated seek).
-        const at = sourceFrame(run, spf);
         if (i > lastFrame) {
           eof = true;
         } else {
           // Say where this reads from before waiting: the source evicts only
           // frames behind its readers, so a start past a full cache (a clip
           // deep into a long file) would otherwise wait for room forever.
-          this.source.setReadFrame(at, this);
-          await this.source.waitFor(at);
+          this.source.setReadFrame(i, this);
+          await this.source.waitFor(i);
           if (run.cancelled) return;
           const idx = this.source.index;
-          if (at >= idx.count) {
+          if (i >= idx.count) {
             if (this.source.error) throw this.source.error;
             if (this.source.complete) eof = true;
           } else {
-            const n = Math.min(idx.count - at, BATCH_FRAMES, lastFrame + 1 - i);
-            for (let k = 0; k < n; k++) {
-              const data = this.source.frame(at + k);
+            const end = Math.min(idx.count, i + BATCH_FRAMES, lastFrame + 1);
+            for (let k = i; k < end; k++) {
+              const data = this.source.frame(k);
               if (!data) {
                 // Evicted from the cache: fetch from its exact offset ourselves.
                 run.mode = 'stream';
-                run.streamFrom = idx.at(at + k);
+                run.streamFrom = idx.at(k);
                 break;
               }
-              frames.push({ offset: idx.at(at + k), data, index: i + k });
+              frames.push({ offset: idx.at(k), data, index: k });
             }
             run.nextFrame += frames.length;
-            this.source.setReadFrame(sourceFrame(run, spf), this);
+            this.source.setReadFrame(run.nextFrame, this);
           }
         }
       } else {
@@ -478,33 +408,22 @@ export class Mp3Decoding implements PcmSource {
             this.seekFetch,
             RANGE_SIZES
           );
-          splitter = new FrameSplitter(run.streamFrom, info.header, run.exact);
+          splitter = new FrameSplitter(run.streamFrom, info.header, true);
         }
         const bytes = await run.stream.read();
         if (run.cancelled) return;
         const t0 = performance.now();
         const split: FrameSplitter =
-          splitter ?? new FrameSplitter(run.streamFrom, info.header, run.exact);
+          splitter ?? new FrameSplitter(run.streamFrom, info.header, true);
         splitter = split;
         for (const f of split.push(bytes ?? new Uint8Array(0), bytes === null)) {
-          if (!run.exact && run.nextFrame < 0) {
-            const est = estimateLanding(info, f.offset);
-            run.nextFrame = est.frame;
-            // From the time asked for, not the first whole frame after the
-            // pre-roll (in the estimated numbering; exact for CBR).
-            run.keepFrom = Math.max(run.keepFrom, est.keepFrom);
-            this.align(run);
-            run.landing = { byte: f.offset, frame: est.frame };
-            debug(`streaming: estimated landing frame ${est.frame} at byte ${f.offset}`);
-          }
           if (run.nextFrame > lastFrame) break;
           frames.push({ ...f, index: run.nextFrame++ });
         }
         this.stats.mainThreadMs += performance.now() - t0;
-        // Where this reads (estimated until the landing is corrected): the
-        // shared download's cache evicts behind it and reads ahead of it.
-        // Unreported, it counts as frame 0, and a full cache stops the download.
-        if (run.nextFrame >= 0) this.source.setReadFrame(sourceFrame(run, spf), this);
+        // Where this reads: the shared cache evicts behind it and reads ahead
+        // of it (unreported, it would count as frame 0 and hold eviction back).
+        this.source.setReadFrame(run.nextFrame, this);
         if (bytes === null || run.nextFrame > lastFrame) eof = true;
       }
       if (frames.length) dec.decode(frames);
@@ -513,26 +432,10 @@ export class Mp3Decoding implements PcmSource {
         lastYield = performance.now();
         if (run.cancelled) return;
       }
-      if (eof && run.landing && clipInside()) {
-        // A clip end reached in estimated frame numbers: before ending, wait
-        // (while there is audio in hand) for the download to show where we
-        // really are; the end may move and need more frames.
-        while (
-          run.landing &&
-          !run.cancelled &&
-          run.hooks.secondsAhead() > 2 &&
-          !this.source.error
-        ) {
-          await new Promise((r) => setTimeout(r, 250));
-          this.correctLanding(run);
-        }
-        if (run.cancelled) return;
-        if (!run.landing && run.nextFrame <= lastFrameOf()) continue;
-      }
       if (eof) {
         await dec.flush();
         if (run.cancelled) return;
-        this.finishInput(run, dec, clipInside());
+        this.finishInput(run, dec, clipInside);
         return;
       }
     }
@@ -569,7 +472,7 @@ export class Mp3Decoding implements PcmSource {
     // Only a clip ending inside the file: one that reaches its end is
     // trimmed once, by finishInput, from the real end (cutting here too
     // would take the end padding off twice, and real audio with it).
-    const clipInside = run.keepTo + run.timeShift < rawEnd(this.info);
+    const clipInside = run.keepTo < rawEnd(this.info);
     const [a, b] = keepSlice(
       pcm.rawStart,
       len,

@@ -191,8 +191,7 @@ export interface TrackInfo {
    * seconds, relative to the clip like currentTime, sorted and merged (the
    * HTMLMediaElement.buffered model). For a scrubber's "buffered" bar.
    * - Streaming: the downloaded part still in the cache (evicted spans drop
-   *   out), plus what is decoded ahead of the position; a seek past the
-   *   download leaves a hole before it.
+   *   out), plus what is decoded ahead of the position.
    * - On an <audio> element: the element's buffered ranges.
    */
   buffered: Array<[start: number, end: number]>;
@@ -206,7 +205,11 @@ export interface StreamingTrackInfo {
   active: boolean;
   /** Waiting for the network (the audio ran out). */
   buffering: boolean;
-  /** currentTime is exact (false right after a seek past the download, until it catches up). */
+  /**
+   * Always true: currentTime is exact (a start or seek past the download
+   * waits for it rather than estimating). Kept for compatibility.
+   * @deprecated
+   */
   positionExact: boolean;
   /** The file has a LAME tag, so its joins are sample-exact (false: a small gap or overlap). */
   gaplessExact: boolean;
