@@ -715,4 +715,44 @@ describe('StreamingTrack', () => {
     },
     15000
   );
+
+  it('ends a clip whose corrected end is already behind the playhead', async () => {
+    // A correction larger than what's left to play: the new end has passed.
+    // The chunks past it are dropped, and the run must still report it ended
+    // (nothing else will), not play on silently.
+    const file = mp3(20000, (i) => Math.min(255, Math.floor((i / 100) ** 0.95 * 256)));
+    let release = () => {};
+    const released = new Promise<void>((r) => (release = r));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_u: string, init?: RequestInit) => {
+        const m = /bytes=(\d+)-(\d+)/.exec((init!.headers as Record<string, string>).Range)!;
+        const a = +m[1];
+        if (+m[2] - a + 1 === 1024 * 1024 && a >= 2 * 1024 * 1024) await released;
+        if (a >= file.length) return new Response(null, { status: 416 });
+        return new Response(file.slice(a, Math.min(+m[2], file.length - 1) + 1), { status: 206 });
+      })
+    );
+    const { c, t, events } = setup(file, { aheadSec: 30 });
+    const startSec = (15000 * 1152) / 44100;
+    await t.prepare(startSec, startSec + 6);
+    t.play(null);
+    // Play 3.5 s of the 6 s clip (estimated), landing still unknown.
+    await playOut(c, () => t.currentFileTime! > startSec + 3.5);
+    const before = t.currentFileTime!;
+    expect(t.positionExact).toBe(false);
+    release();
+    await vi.waitFor(() => expect(t.positionExact).toBe(true), { timeout: 5000 });
+    // The correction moved the clip's end (6 s after its start, in the real
+    // file) behind where it's playing.
+    expect(startSec + 6 - (t.currentFileTime ?? before)).toBeLessThan(0);
+    // A node stopped at a time already past ends at once in a browser.
+    const now = (c as unknown as { currentTime: number }).currentTime;
+    for (const n of nodes(c)) {
+      const when = (n.stop.mock.calls[0] as number[] | undefined)?.[0];
+      if (when !== undefined && when <= now + 1e-9 && n.onended) n.simulateEnded();
+    }
+    await vi.waitFor(() => expect(events).toContain('ended'), { timeout: 2000 });
+    expect(events).not.toContain('stall:true');
+  }, 15000);
 });

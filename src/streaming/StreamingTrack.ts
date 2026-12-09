@@ -127,11 +127,6 @@ class Run {
   startAt: number | null | undefined = undefined;
   readyNotified = false;
   settledNotified = false;
-
-  /** All output samples, once the input is done. */
-  get outTotal(): number | null {
-    return this.pcm.done ? this.pcm.total : null;
-  }
 }
 
 export class StreamingTrack {
@@ -457,7 +452,9 @@ export class StreamingTrack {
     setTimeout(() => this.maybeSettled(r), audibleIn * 1000 + 20);
     // Nothing left to play (a start at the very end): no chunk will end to
     // say the track did, so say it now (after this call, not inside it).
-    const total = r.outTotal;
+    // Settled, not only once the input is done: a clip end a correction
+    // moved is known before the decoder gets round to finishing.
+    const total = r.pcm.settledTotal;
     if (total !== null && p >= total && !r.ended) {
       r.ended = true;
       queueMicrotask(() => {
@@ -509,6 +506,15 @@ export class StreamingTrack {
       return true;
     });
     r.outCut = total;
+    // Playing with nothing left: the new end is already behind the playhead,
+    // and no chunk will end to say so (the one across it, if any, stops at it
+    // and reports then). Paused, resume() finds there's nothing to play.
+    if (!r.chunks.length && r.pausedAt === null && r.t0Frame !== null && !r.ended) {
+      r.ended = true;
+      queueMicrotask(() => {
+        if (!r.cancelled && this.run === r && !this.destroyed) this.cb.onEnded();
+      });
+    }
   }
 
   private stopNodes(r: Run): void {
@@ -669,7 +675,7 @@ export class StreamingTrack {
     run.pcm.wake();
     this.maybeSettled(run);
     const end = chunk.outPos + chunk.buffer.length;
-    const total = run.outTotal;
+    const total = run.pcm.settledTotal;
     if (total !== null && end >= total) {
       run.ended = true;
       this.cb.onEnded();
