@@ -317,7 +317,9 @@ export class StreamingTrack {
       {
         onData: () => this.onData(run),
         onEndChanged: () => {
-          if (!run.cancelled) this.cb.onEndChanged();
+          if (run.cancelled) return;
+          this.cutBackTo(run);
+          this.cb.onEndChanged();
         },
         onError: (e) => this.fail(run, e),
         hasEnough: () => this.enoughAhead(run),
@@ -462,6 +464,51 @@ export class StreamingTrack {
         if (!r.cancelled && this.run === r && !this.destroyed) this.cb.onEnded();
       });
     }
+  }
+
+  /**
+   * The run's end moved earlier than audio already cut into chunks (a clip
+   * end, once a TOC-estimated landing is corrected): drop the chunks past it
+   * and shorten the one across it, scheduled or not.
+   */
+  private cutBackTo(r: Run): void {
+    // Only a settled end: a whole file's is a frame-count estimate until the
+    // input is done (it can run a few samples longer).
+    const total = r.pcm.settledTotal;
+    if (total === null || r.outCut <= total) return;
+    r.chunks = r.chunks.filter((c) => {
+      const len = c.buffer.length;
+      if (c.outPos + len <= total) return true;
+      const node = c.node;
+      if (c.outPos >= total) {
+        c.node = null;
+        if (node) {
+          node.onended = null;
+          try {
+            node.stop();
+          } catch {
+            /* not started */
+          }
+          node.disconnect();
+        }
+        this.playStats.chunkBytes -= c.bytes;
+        return false;
+      }
+      // Across the end: keep its first part. A scheduled node stops at the
+      // end, sample-exact; the shorter buffer is what a resume schedules.
+      const keep = total - c.outPos;
+      const short = this.ctx.createBuffer(c.buffer.numberOfChannels, keep, this.rate);
+      for (let ch = 0; ch < c.buffer.numberOfChannels; ch++) {
+        short.copyToChannel(c.buffer.getChannelData(ch).subarray(0, keep), ch);
+      }
+      if (node && r.t0Frame !== null) node.stop(chunkWhen(r.t0Frame, total, this.rate));
+      c.buffer = short;
+      const bytes = keep * short.numberOfChannels * 4;
+      this.playStats.chunkBytes += bytes - c.bytes;
+      c.bytes = bytes;
+      return true;
+    });
+    r.outCut = total;
   }
 
   private stopNodes(r: Run): void {

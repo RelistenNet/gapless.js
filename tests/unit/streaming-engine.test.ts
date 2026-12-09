@@ -16,7 +16,10 @@ vi.mock('../../src/streaming/decoders', () => {
     decode(frames: IndexedFrame[]): void {
       for (const f of frames) {
         (globalThis as { __offsets?: number[] }).__offsets?.push(f.offset);
-        const fill = (globalThis as { __fakeFill?: number }).__fakeFill;
+        const g = globalThis as { __fakeFill?: number; __fillByOffset?: boolean };
+        // __fillByOffset: the frame's real index (from its byte offset; frame
+        // k is at 417 * (k + 1), after the Xing frame), whatever the run calls it.
+        const fill = g.__fillByOffset ? f.offset / 417 - 1 : g.__fakeFill;
         const ch = new Float32Array(1152).fill(fill ?? f.index);
         this.onOutput({ rawStart: f.index * 1152, channels: [ch, ch.slice()] });
       }
@@ -624,4 +627,92 @@ describe('StreamingTrack', () => {
     expect(offsets.length).toBeGreaterThan(200);
     for (let k = 1; k < offsets.length; k++) expect(offsets[k] - offsets[k - 1]).toBe(417);
   }, 15000);
+
+  it.each([
+    ['earlier', 0.99],
+    ['later', 1.01],
+  ])(
+    'a clip whose estimated landing is corrected after its end was decoded ends exactly (end moves %s)',
+    async (_, skew) => {
+      // The run decodes up to its clip end (in estimated frame numbers)
+      // before the download reaches the landing. The correction then moves
+      // the end: what was decoded past the real end must go, or what's missing
+      // up to it must follow on, with no hole and no repeat.
+      const file = mp3(20000, (i) => Math.min(255, Math.floor((i / 100) ** skew * 256)));
+      // Hold the shared download (1 MB requests) past 2 MB until released;
+      // the run's own stream (64 KB / 256 KB) is served.
+      let release = () => {};
+      const released = new Promise<void>((r) => (release = r));
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (_u: string, init?: RequestInit) => {
+          const m = /bytes=(\d+)-(\d+)/.exec((init!.headers as Record<string, string>).Range)!;
+          const a = +m[1];
+          const size = +m[2] - a + 1;
+          if (size === 1024 * 1024 && a >= 2 * 1024 * 1024) await released;
+          if (a >= file.length) return new Response(null, { status: 416 });
+          return new Response(file.slice(a, Math.min(+m[2], file.length - 1) + 1), { status: 206 });
+        })
+      );
+      const g = globalThis as { __fillByOffset?: boolean };
+      g.__fillByOffset = true;
+      try {
+        const { c, t, events } = setup(file, { aheadSec: 30 });
+        const startSec = (15000 * 1152) / 44100;
+        const endSec = startSec + 6;
+        await t.prepare(startSec, endSec);
+        t.play(null);
+        // Decoded to the (estimated) end, landing not yet known.
+        await vi.waitFor(() => expect(t.decodedToFileTime!).toBeGreaterThan(endSec - 0.05), {
+          timeout: 5000,
+        });
+        expect(t.positionExact).toBe(false);
+        release();
+        await vi.waitFor(() => expect(t.positionExact).toBe(true), { timeout: 5000 });
+        // The decoder finishes its input once it sees the correction (within
+        // its 250 ms check); in real time that's before playback gets there.
+        const run = (t as unknown as { run: { pcm: { done: boolean } } }).run;
+        await vi.waitFor(() => expect(run.pcm.done).toBe(true), { timeout: 3000 });
+        await playOut(c, () => events.includes('ended'));
+        expect(events).toContain('ended');
+        expect(events).not.toContain('stall:true');
+        const out: number[] = [];
+        const ns = nodes(c)
+          .filter((n) => n.start.mock.calls.length)
+          .sort(
+            (a, b) => (a.start.mock.calls[0][0] as number) - (b.start.mock.calls[0][0] as number)
+          );
+        for (const n of ns) {
+          let d = (
+            n.buffer as unknown as { getChannelData(i: number): Float32Array }
+          ).getChannelData(0);
+          // What it really plays: stop() with no time drops it, stop(when) cuts it there.
+          const stopCall = n.stop.mock.calls[0] as number[] | undefined;
+          if (stopCall && stopCall[0] === undefined) continue;
+          if (stopCall) {
+            const from = n.start.mock.calls[0][0] as number;
+            d = d.subarray(0, Math.round((stopCall[0] - from) * 44100));
+          }
+          for (const v of d) out.push(v);
+        }
+        // Frames run on: each sample is the same frame as the last, or the next.
+        for (let i = 1; i < out.length; i++) {
+          const step = out[i] - out[i - 1];
+          if (step !== 0 && step !== 1)
+            throw new Error(`frame ${out[i - 1]} → ${out[i]} at sample ${i}`);
+        }
+        // It ends on the clip's last sample: raw sample endSec * rate + the
+        // start trim (LAME delay 576 + decoder delay 529).
+        const endRaw = Math.round(endSec * 44100) + 1105;
+        const last = out.at(-1)!;
+        expect(last).toBe(Math.floor((endRaw - 1) / 1152));
+        let tail = 0;
+        for (let i = out.length - 1; i >= 0 && out[i] === last; i--) tail++;
+        expect(tail).toBe(endRaw - last * 1152);
+      } finally {
+        delete g.__fillByOffset;
+      }
+    },
+    15000
+  );
 });

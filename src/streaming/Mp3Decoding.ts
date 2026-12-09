@@ -129,7 +129,28 @@ class Mp3Run implements PcmRun {
   }
 
   get available(): number {
-    return this.pendingLen;
+    // Up to the clip end: past it is held while the landing is an estimate
+    // (the end may move either way once it's corrected), and trimmed then.
+    if (this.outLimit === null) return this.pendingLen;
+    return Math.max(0, Math.min(this.pendingLen, this.outLimit - this.taken));
+  }
+
+  /** Drop output past `total` samples that hasn't been taken (what has, has played). */
+  trimTo(total: number): void {
+    let excess = Math.min(this.produced - total, this.pendingLen);
+    while (excess > 0) {
+      const piece = this.pending[this.pending.length - 1];
+      const len = piece[0].length;
+      if (len <= excess) {
+        this.pending.pop();
+        this.pendingLen -= len;
+        excess -= len;
+      } else {
+        this.pending[this.pending.length - 1] = piece.map((p) => p.subarray(0, len - excess));
+        this.pendingLen -= excess;
+        excess = 0;
+      }
+    }
   }
 
   get done(): boolean {
@@ -138,6 +159,11 @@ class Mp3Run implements PcmRun {
 
   get total(): number | null {
     return this.outTotal ?? this.expectedOut;
+  }
+
+  get settledTotal(): number | null {
+    if (this.outTotal !== null) return this.outTotal;
+    return this.outLimit !== null && !this.landing ? this.outLimit : null;
   }
 
   get estimatedTotal(): number | null {
@@ -339,6 +365,9 @@ export class Mp3Decoding implements PcmSource {
     if (isFinite(r.keepTo) && !r.inputDone) r.keepTo -= r.timeShift;
     this.align(r);
     r.expectedOut = this.expected(r);
+    // Moved earlier: what was decoded past the new end goes. (Moved later:
+    // nothing past the old end was cut, so decoding just carries on.)
+    if (r.outLimit !== null) r.trimTo(r.outLimit);
     this.debug(`streaming: landing corrected by ${(r.timeShift / info.sampleRate).toFixed(3)} s`);
     queueMicrotask(() => {
       if (!r.cancelled) r.hooks.onEndChanged();
@@ -546,8 +575,13 @@ export class Mp3Decoding implements PcmSource {
     const last = run.tail.finish(clipInside ? 0 : run.endTrim + dec.tailExtra);
     if (last[0]?.length) this.emitOut(run, run.resampler.push(last));
     this.emitOut(run, run.resampler.push(this.emptyPlanes(), true));
+    // Ended with the landing never corrected (the download failed): the clip
+    // ends where the estimate put it.
+    if (run.outLimit !== null) run.trimTo(run.outLimit);
     this.stats.mainThreadMs += performance.now() - t0;
-    run.outTotal = run.produced;
+    // A clip ends at its end even if the player took more before the landing
+    // was corrected (it cuts that back itself: StreamingTrack.cutBackTo).
+    run.outTotal = run.outLimit !== null ? Math.min(run.produced, run.outLimit) : run.produced;
     if (run.expectedOut !== null && run.expectedOut !== run.outTotal) {
       this.debug(`streaming: ${run.outTotal - run.expectedOut} samples more than expected`);
     }
@@ -569,12 +603,14 @@ export class Mp3Decoding implements PcmSource {
     // Only a clip ending inside the file: one that reaches its end is
     // trimmed once, by finishInput, from the real end (cutting here too
     // would take the end padding off twice, and real audio with it).
+    // While the landing is an estimate the end may move later: keep feeding
+    // past it, so carrying on from there has no hole (cut once it's known).
     const clipInside = run.keepTo + run.timeShift < rawEnd(this.info);
     const [a, b] = keepSlice(
       pcm.rawStart,
       len,
       run.feedFrom,
-      clipInside ? run.keepTo + 64 : Infinity
+      clipInside && !run.landing ? run.keepTo + 64 : Infinity
     );
     if (b > a) {
       const kept = run.tail.push(pcm.channels.map((c) => c.subarray(a, b)));
@@ -590,8 +626,12 @@ export class Mp3Decoding implements PcmSource {
     const pos = run.resOut;
     run.resOut += n;
     const a = Math.min(n, Math.max(0, run.dropOut - pos));
+    // Uncut while the landing is an estimate (see onPcm): available() holds
+    // back what's past the end, and the correction (or finishInput) trims it.
     const b =
-      run.outLimit === null ? n : Math.max(a, Math.min(n, run.dropOut + run.outLimit - pos));
+      run.outLimit === null || run.landing
+        ? n
+        : Math.max(a, Math.min(n, run.dropOut + run.outLimit - pos));
     if (b <= a) return;
     const kept = a === 0 && b === n ? planes : planes.map((p) => p.subarray(a, b));
     run.pending.push(kept);

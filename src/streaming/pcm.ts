@@ -52,6 +52,11 @@ export interface PcmRun {
   readonly total: number | null;
   /** As total, or an estimate when that is unknown. */
   readonly estimatedTotal: number | null;
+  /**
+   * The output's length when it is settled: the input is done, or it ends at
+   * a clip cut whose place is known (not an estimate). Null otherwise.
+   */
+  readonly settledTotal: number | null;
   /** Bytes of decoded audio held and not yet taken. */
   readonly heldBytes: number;
   /** Take the next `n` available samples, one array per channel. */
