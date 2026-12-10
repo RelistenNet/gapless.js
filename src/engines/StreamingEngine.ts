@@ -59,6 +59,8 @@ export class StreamingEngine implements PlaybackEngine {
   /** Clip-relative position to start from when not playing. */
   private _seek = 0;
   private _scheduledStart: number | null = null;
+  /** Paused mid-run, with no seek since: play() resumes that run. */
+  private _pausedHere = false;
   /** Bumped on every reposition: stale prepare() continuations are dropped. */
   private _gen = 0;
   /** The _gen of a prepare() still in progress, or null. */
@@ -189,9 +191,17 @@ export class StreamingEngine implements PlaybackEngine {
     }
     this._scheduledStart = null;
     this.track._resetFade();
-    // A prepared (or paused) run right here plays on; otherwise prepare one here first.
+    // The run paused here (no seek since) plays on, whatever its position now
+    // reads: a TOC-estimated landing corrected while paused moves it, and a new
+    // run from the old reading would replay or skip that much. Otherwise a
+    // prepared run right here plays on, or one is prepared here first.
+    const resumeHere = this._pausedHere;
+    this._pausedHere = false;
     const here = player.currentFileTime;
-    if (here !== null && Math.abs(here - (this.track.clipStart + this._seek)) < 0.001) {
+    if (
+      here !== null &&
+      (resumeHere || Math.abs(here - (this.track.clipStart + this._seek)) < 0.001)
+    ) {
       player.play(null);
     } else {
       void this._prepare();
@@ -227,13 +237,19 @@ export class StreamingEngine implements PlaybackEngine {
   }
 
   pause(): void {
-    this._seek = this.currentTime;
+    const wasPlaying = this._playing;
     this._playing = false;
+    // Pause first, then read where: the run's paused position is fixed, while
+    // the AudioContext clock can move on between two reads in one task.
     this._player?.pause();
+    this._seek = this.currentTime;
+    this._pausedHere =
+      wasPlaying && this._preparing === null && this._player?.currentFileTime != null;
   }
 
   seek(clipTime: number): void {
     this._seek = clipTime;
+    this._pausedHere = false;
     const player = this._player;
     if (!player || (!this._playing && player.runStartFileTime === null)) return;
     // A prepared run already waiting right here (going to a preloaded track
