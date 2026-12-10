@@ -268,7 +268,12 @@ export class TrackSource {
         return info;
       }
       if (!v) throw new StreamingUnsupportedError('file ended before the first MP3 frame');
-      if (head.length > 512 * 1024) throw new StreamingUnsupportedError('no MP3 frame found');
+      // Past any ID3 tag (read through, cover art can be big): that much with
+      // no frame isn't an MP3.
+      const tag = start === 0 && head.length >= 10 ? id3v2Size(head) : 0;
+      if (head.length - tag > 512 * 1024) {
+        throw new StreamingUnsupportedError('no MP3 frame found');
+      }
     }
   }
 

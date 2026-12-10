@@ -298,6 +298,40 @@ describe('TrackSource', () => {
     expect(calls).toEqual(['bytes=0-']);
   });
 
+  it('opened to play, reads through a tag bigger than the head limit when that is quicker', async () => {
+    // 1 MB of cover art, streamed in 64 KB pieces as fast as they're read:
+    // reading on beats a new request, and the tag's bytes don't count toward
+    // the "no frame in the first 512 KB" limit.
+    const file = mp3(200, 1024 * 1024);
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const range = (init!.headers as Record<string, string>).Range;
+        calls.push(range);
+        const a = +/bytes=(\d+)-/.exec(range)![1];
+        // A first byte that takes a while: a new request costs that again.
+        await new Promise((r) => setTimeout(r, 100));
+        let o = a;
+        const body = new ReadableStream<Uint8Array>({
+          pull(ctl) {
+            if (o >= file.length) return ctl.close();
+            ctl.enqueue(file.slice(o, o + 64 * 1024));
+            o += 64 * 1024;
+          },
+        });
+        return new Response(body, {
+          status: 206,
+          headers: { 'Content-Range': `bytes ${a}-${file.length - 1}/${file.length}` },
+        });
+      })
+    );
+    const src = new TrackSource({ url: 'x' });
+    const info = await src.open({ toEnd: true });
+    expect(info.audioOffset).toBe(1024 * 1024 + 417);
+    expect(calls).toEqual(['bytes=0-']); // read through, not skipped
+  });
+
   it('downloads only what a preloading track needs until allowed further', async () => {
     const { calls } = serve(mp3(2000), { contentRange: 'total' });
     const src = new TrackSource({ url: 'x' });
