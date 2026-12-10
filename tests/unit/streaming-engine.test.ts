@@ -47,23 +47,31 @@ function frame(fill: number): Uint8Array {
   return f;
 }
 
-/** `toc`: the Xing TOC's 100 entries (default: linear, right for this CBR file). */
+/**
+ * `toc`: the Xing TOC's 100 entries (default: linear, right for this CBR
+ * file). `noFrameCount`: a Xing header without its frame count, so the
+ * file's length is known only once all of it is indexed.
+ */
 function mp3(
   n: number,
-  toc: (i: number) => number = (i) => Math.floor((i / 100) * 256)
+  toc: (i: number) => number = (i) => Math.floor((i / 100) * 256),
+  { noFrameCount = false } = {}
 ): Uint8Array {
   const x = frame(0);
   let p = 36;
-  x.set([0x58, 0x69, 0x6e, 0x67, 0, 0, 0, 0x0f], p);
+  x.set([0x58, 0x69, 0x6e, 0x67, 0, 0, 0, noFrameCount ? 0x0e : 0x0f], p);
   p += 8;
   const u32 = (v: number) => [(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255];
-  x.set(u32(n), p);
-  x.set(u32(417 * (n + 1)), p + 4);
+  if (!noFrameCount) {
+    x.set(u32(n), p);
+    p += 4;
+  }
+  x.set(u32(417 * (n + 1)), p);
   x.set(
     Array.from({ length: 100 }, (_, i) => toc(i)),
-    p + 8
+    p + 4
   );
-  p += 112;
+  p += 108;
   x.set(
     [...'LAME3.99r'].map((c) => c.charCodeAt(0)),
     p
@@ -609,4 +617,24 @@ describe('StreamingTrack', () => {
     expect(out.length).toBe(endRaw - startRaw);
     expect(out.at(-1)).toBe(Math.floor((endRaw - 1) / 1152));
   }, 15000);
+
+  it("trims a file's end padding when a clip end past it turns out to be the file end", async () => {
+    // No frame count: the length is learned once all of it is indexed. A clip
+    // end past it is then the file's end, whose LAME padding must go, not a
+    // cut inside the file (which keeps it).
+    const file = mp3(400, undefined, { noFrameCount: true });
+    serve(file);
+    const { c, t, events } = setup(file);
+    await t.prepare(0, 20); // the file is ~10.4 s
+    t.play(null);
+    await playOut(c, () => events.includes('ended'));
+    expect(events).toContain('ended');
+    let total = 0;
+    for (const n of nodes(c).filter((x) => x.start.mock.calls.length)) {
+      total += (n.buffer as unknown as { length: number }).length;
+    }
+    // 400 frames, minus the start trim (LAME 576 + decoder 529) and the end
+    // padding (LAME 1000 - decoder 529).
+    expect(total).toBe(400 * 1152 - 1105 - 471);
+  });
 });

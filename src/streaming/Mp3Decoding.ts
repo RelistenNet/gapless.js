@@ -337,8 +337,11 @@ export class Mp3Decoding implements PcmSource {
     dec.onError = (e) => this.fail(run, e);
     const spf = info.samplesPerFrame;
     // A clip that ends inside the file: decode just past its end, then stop.
-    const clipInside = run.keepTo < rawEnd(info);
-    const lastFrame = clipInside ? Math.ceil(run.keepTo / spf) + 1 : Infinity;
+    // Asked each time: a file without a frame count learns its length only
+    // once all of it is indexed, and a clip end past it is then the file end
+    // (whose padding finishInput trims), not a cut.
+    const clipInside = () => run.keepTo < rawEnd(info);
+    const lastFrameOf = () => (clipInside() ? Math.ceil(run.keepTo / spf) + 1 : Infinity);
     let splitter: FrameSplitter | null = null;
     let lastYield = performance.now();
     for (;;) {
@@ -358,6 +361,7 @@ export class Mp3Decoding implements PcmSource {
         run.wakeFn = null;
       }
       if (run.cancelled) return;
+      const lastFrame = lastFrameOf();
       let eof = false;
       const frames: IndexedFrame[] = [];
       // Streaming frames evicted from the cache: back to the cache once it
@@ -435,7 +439,7 @@ export class Mp3Decoding implements PcmSource {
       if (eof) {
         await dec.flush();
         if (run.cancelled) return;
-        this.finishInput(run, dec, clipInside);
+        this.finishInput(run, dec, clipInside());
         return;
       }
     }
