@@ -3,9 +3,7 @@ import {
   keepSlice,
   rawAt,
   rawEnd,
-  planSeek,
   planStart,
-  estimateLanding,
   chunkWhen,
   nextChunkLength,
   TailHoldback,
@@ -57,34 +55,6 @@ describe('keepSlice (gapless trimming)', () => {
       kept += b - a;
     }
     expect(kept).toBe(info.totalSamples);
-  });
-});
-
-describe('planSeek / estimateLanding', () => {
-  const index = (count: number) => ({ count, at: (i: number) => 763 + i * 600 });
-
-  it('is exact where the frame index reaches, with a preroll', () => {
-    const p = planSeek(info, 10, index(1000))!;
-    const target = rawAt(info, 10);
-    expect(p.exact).toBe(true);
-    expect(p.keepFrom).toBe(target);
-    expect(p.frame).toBe(Math.floor(target / 1152) - SEEK_PREROLL_FRAMES);
-    expect(p.byte).toBe(763 + p.frame * 600);
-  });
-
-  it('falls back to the TOC beyond the index', () => {
-    const p = planSeek(info, 266.5, index(10))!;
-    expect(p.exact).toBe(false);
-    expect(p.frame).toBe(-1);
-    // Linear TOC: half the duration ≈ half the bytes (centered entries add 0.5/256).
-    expect(p.byte - info.firstFrameOffset).toBeCloseTo(12727439 * ((128.5 - 0.0) / 256), -4);
-    const land = estimateLanding(info, p.byte);
-    expect(land.keepFrom).toBe((land.frame + SEEK_PREROLL_FRAMES) * 1152);
-    expect((land.frame * 1152 - info.startTrim) / 44100).toBeCloseTo(266.5, 0);
-  });
-
-  it('cannot seek without an index or a TOC', () => {
-    expect(planSeek({ ...info, xing: null }, 100, index(10))).toBeNull();
   });
 });
 
@@ -152,47 +122,12 @@ describe('TailHoldback', () => {
   });
 });
 
-describe('seeking past the download in a CBR file (LAME Info header)', () => {
-  // 192 kbit/s at 44.1 kHz: frames of 626 or 627 bytes, 626.94 on average.
-  const frames = 4594;
-  const perFrame = (144 * 192000) / 44100;
-  const audioOffset = 627;
-  const cbr: StreamInfo = {
-    ...info,
-    firstFrameOffset: 0,
-    audioOffset,
-    xing: {
-      ...info.xing!,
-      tag: 'Info',
-      frames,
-      bytes: audioOffset + Math.round(frames * perFrame),
-    },
-    totalFrames: frames,
-    totalSamples: frames * 1152 - info.startTrim - info.endTrim,
-  };
-  /** Where LAME puts frame k: padding keeps the running total on the average. */
-  const frameStart = (k: number) => audioOffset + Math.floor(k * perFrame);
-
-  it('fetches from the exact byte of the first pre-roll frame', () => {
-    const p = planStart(cbr, 90, { count: 100, downloadedTo: 60_000, complete: false });
-    expect(p.mode).toBe('estimate');
-    if (p.mode !== 'estimate') return;
-    const target = rawAt(cbr, 90);
-    const first = Math.floor(target / 1152) - SEEK_PREROLL_FRAMES;
-    // Just before that frame's header, so it is the first one found.
-    expect(p.byte).toBeLessThanOrEqual(frameStart(first));
-    expect(p.byte).toBeGreaterThan(frameStart(first) - 4);
+describe('planStart', () => {
+  it('starts a few frames early (decoder pre-roll) and plays from the exact sample', () => {
+    const p = planStart(info, 90);
+    const target = rawAt(info, 90);
     expect(p.keepFrom).toBe(target);
-  });
-
-  it('knows exactly which frame a byte is, so the landing needs no correction', () => {
-    for (const k of [1, 37, 1000, 3446, 4500]) {
-      expect(estimateLanding(cbr, frameStart(k)).frame).toBe(k);
-    }
-  });
-
-  it('a VBR file still goes by the TOC', () => {
-    const p = planStart(info, 300, { count: 1000, downloadedTo: 400_000, complete: false });
-    expect(p.mode).toBe('estimate');
+    expect(p.frame).toBe(Math.floor(target / 1152) - SEEK_PREROLL_FRAMES);
+    expect(planStart(info, 0)).toEqual({ frame: 0, keepFrom: info.startTrim });
   });
 });

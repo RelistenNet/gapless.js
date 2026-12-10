@@ -4,7 +4,6 @@
 // to cut the next chunk. No Web Audio here, so it is unit-testable.
 // ---------------------------------------------------------------------------
 
-import { tocByteFor, tocFractionAt } from './mp3';
 import type { StreamInfo } from './mp3';
 
 /**
@@ -42,88 +41,6 @@ export function rawAt(info: StreamInfo, t: number): number {
  * bitrates) and the first frame lacks its MDCT overlap.
  */
 export const SEEK_PREROLL_FRAMES = 3;
-
-export interface SeekPlan {
-  /** Byte to start fetching at (a frame boundary if exact, an estimate otherwise). */
-  byte: number;
-  /** Frame index the fetch starts at (estimated when !exact). */
-  frame: number;
-  /** First raw sample to play. */
-  keepFrom: number;
-  /** True if the landing position is known exactly (frame index known). */
-  exact: boolean;
-}
-
-/**
- * Where to start fetching/decoding for a seek to `t`. With the frame's byte
- * offset known (`frameOffsets`, from frames already parsed in order from the
- * start), the seek is sample-exact. Otherwise the Xing TOC gives a byte
- * estimate; the caller resyncs on a frame header there and calls
- * estimateLanding with the byte it really landed on.
- */
-export function planSeek(
-  info: StreamInfo,
-  t: number,
-  frameOffsets: { count: number; at(i: number): number }
-): SeekPlan | null {
-  const spf = info.samplesPerFrame;
-  const target = rawAt(info, Math.max(0, t));
-  const frame = Math.floor(target / spf);
-  const start = Math.max(0, frame - SEEK_PREROLL_FRAMES);
-  if (frame < frameOffsets.count) {
-    return { byte: frameOffsets.at(start), frame: start, keepFrom: target, exact: true };
-  }
-  const x = info.xing;
-  if (!x?.toc || !x.bytes || info.totalSamples === null) return null;
-  const dur = info.totalSamples / info.sampleRate;
-  const rel = tocByteFor(x.toc, x.bytes, Math.min(1, t / dur));
-  // frame -1: unknown until the caller lands on a frame (see estimateLanding).
-  return { byte: info.firstFrameOffset + rel, frame: -1, keepFrom: target, exact: false };
-}
-
-/**
- * After an estimated seek resynced on the frame at `byte`: the frame index we
- * take it to be, and the first raw sample to play (after the preroll).
- */
-/**
- * Average bytes per audio frame of a LAME CBR file (an 'Info' header with
- * frame and byte counts), or null for anything else. Every frame of a CBR
- * stream is that size to within its padding byte, so byte ↔ frame is exact
- * arithmetic there, where a VBR file needs the TOC's estimate.
- */
-export function cbrFrameBytes(info: StreamInfo): number | null {
-  const x = info.xing;
-  if (x?.tag !== 'Info' || !x.frames || !x.bytes) return null;
-  return (info.firstFrameOffset + x.bytes - info.audioOffset) / x.frames;
-}
-
-/**
- * Byte offset of frame `frame` in a CBR stream, rounded down a little: a
- * fetch from here finds that frame's header (not the next one's) first.
- */
-function cbrByteOf(info: StreamInfo, perFrame: number, frame: number): number {
-  return Math.max(info.audioOffset, info.audioOffset + Math.round(frame * perFrame) - 2);
-}
-
-export function estimateLanding(
-  info: StreamInfo,
-  byte: number
-): { frame: number; keepFrom: number } {
-  const perFrame = cbrFrameBytes(info);
-  if (perFrame !== null) {
-    // CBR: the frame at this byte, exactly.
-    const frame = Math.max(0, Math.round((byte - info.audioOffset) / perFrame));
-    return { frame, keepFrom: (frame + SEEK_PREROLL_FRAMES) * info.samplesPerFrame };
-  }
-  const x = info.xing;
-  if (!x?.toc || !x.bytes || info.totalSamples === null) {
-    throw new Error('gapless streaming: estimateLanding needs a Xing TOC');
-  }
-  const dur = info.totalSamples / info.sampleRate;
-  const t = tocFractionAt(x.toc, x.bytes, byte - info.firstFrameOffset) * dur;
-  const frame = Math.max(0, Math.round(rawAt(info, t) / info.samplesPerFrame));
-  return { frame, keepFrom: (frame + SEEK_PREROLL_FRAMES) * info.samplesPerFrame };
-}
 
 /**
  * Context time (s) at which output sample `outPos` of a run anchored at
@@ -167,7 +84,7 @@ export function nextChunkLength(
 /**
  * Holds back the last `n` samples of a planar stream until it ends, then
  * drops them: the end trim (LAME padding) applied at end of stream, so it is
- * right even when the frame index is only an estimate (after a TOC seek).
+ * right whatever the decoder's output is cut into.
  */
 export class TailHoldback {
   private readonly n: number;
@@ -231,44 +148,17 @@ export class TailHoldback {
   }
 }
 
-/** How far past the download (bytes) a seek still waits for it rather than jumping ahead. */
-export const SEEK_WAIT_BYTES = 512 * 1024;
-
-export type StartPlan =
-  | { mode: 'cache'; frame: number; keepFrom: number }
-  | { mode: 'estimate'; byte: number; keepFrom: number };
-
 /**
- * Where a run starting at file time `t` reads from. Within the download (or
- * just past it) frames come from the source's cache by index: exact. Further
- * ahead, the Xing TOC estimates a byte to fetch from, and the position is an
- * estimate until the download catches up.
+ * Where a run starting at file time `t` reads from: the frame to start
+ * decoding at (a few before the target, for the decoder's pre-roll) and the
+ * first raw sample to play. Always from the source's in-order download, which
+ * knows every frame's place: a start past it waits for it to get there.
  */
-export function planStart(
-  info: StreamInfo,
-  t: number,
-  download: { count: number; downloadedTo: number; complete: boolean }
-): StartPlan {
+export function planStart(info: StreamInfo, t: number): { frame: number; keepFrom: number } {
   const target = rawAt(info, Math.max(0, t));
-  if (t <= 0) return { mode: 'cache', frame: 0, keepFrom: info.startTrim };
+  if (t <= 0) return { frame: 0, keepFrom: info.startTrim };
   const frame = Math.floor(target / info.samplesPerFrame);
-  const cache: StartPlan = {
-    mode: 'cache',
-    frame: Math.max(0, frame - SEEK_PREROLL_FRAMES),
-    keepFrom: target,
-  };
-  if (frame < download.count || download.complete) return cache;
-  const x = info.xing;
-  if (!x?.toc || !x.bytes || info.totalSamples === null) return cache;
-  const perFrame = cbrFrameBytes(info);
-  const dur = info.totalSamples / info.sampleRate;
-  // CBR: the byte of the first pre-roll frame, exactly. VBR: the TOC's estimate.
-  const byte =
-    perFrame !== null
-      ? cbrByteOf(info, perFrame, cache.frame)
-      : info.firstFrameOffset + tocByteFor(x.toc, x.bytes, Math.min(1, t / dur));
-  if (byte < download.downloadedTo + SEEK_WAIT_BYTES) return cache;
-  return { mode: 'estimate', byte, keepFrom: target };
+  return { frame: Math.max(0, frame - SEEK_PREROLL_FRAMES), keepFrom: target };
 }
 
 /**

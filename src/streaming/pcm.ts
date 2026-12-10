@@ -36,12 +36,8 @@ export interface PcmRunHooks {
 /** One continuous stretch of decoded audio, from a start (or seek) point. */
 export interface PcmRun {
   readonly channels: number;
-  /** File time (s) of output sample 0, as now known (an estimated seek is corrected later). */
+  /** File time (s) of output sample 0. */
   readonly startFileTime: number;
-  /** File time (s) the run was placed at, before any correction. */
-  readonly placedFileTime: number;
-  /** startFileTime is exact. */
-  readonly exact: boolean;
   /** Output samples decoded so far, taken or not. */
   readonly produced: number;
   /** Output samples decoded and not yet taken. */
@@ -66,14 +62,14 @@ export interface PcmSource {
   open(): Promise<void>;
   /**
    * Begin decoding a run at `fileTime`, stopping before `endFileTime` (a clip
-   * end, or null for the file end). `exact`: wait for the download rather
-   * than estimate the position. Only `preloadSec` downloads until
+   * end, or null for the file end). A start past the download waits for it
+   * to get there. Only `preloadSec` past the start downloads until
    * downloadAll().
    */
   start(
     fileTime: number,
     endFileTime: number | null,
-    opts: { exact: boolean; preloadSec: number },
+    opts: { preloadSec: number },
     hooks: PcmRunHooks
   ): PcmRun;
   /** Let the whole file download (a run starts with just its preload). */

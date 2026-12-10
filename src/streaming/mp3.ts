@@ -204,54 +204,6 @@ export function parseXing(b: Uint8Array, off: number, h: FrameHeader): XingInfo 
   return { tag, frames, bytes, toc, encoderDelay, encoderPadding, encoder };
 }
 
-/**
- * TOC entry `i` in 1/256ths of the stream. LAME truncates each entry, so the
- * byte it stands for lies in [toc[i], toc[i] + 1): taking the middle removes
- * the bias that truncation adds to every seek. Entry 0 is exact.
- */
-function tocEntry(toc: Uint8Array, i: number, centered: boolean): number {
-  if (i >= 100) return 256;
-  if (i === 0 || !centered) return toc[i];
-  return toc[i] + 0.5;
-}
-
-/**
- * Byte offset (relative to the start of the Xing frame) where the TOC puts
- * `fraction` (0–1) of the duration. Linear interpolation between entries,
- * the way decoders do it. `centered` corrects for LAME's truncation.
- */
-export function tocByteFor(
-  toc: Uint8Array,
-  totalBytes: number,
-  fraction: number,
-  centered = true
-): number {
-  const pct = Math.min(Math.max(fraction, 0), 1) * 100;
-  const a = Math.min(Math.floor(pct), 99);
-  const fa = tocEntry(toc, a, centered);
-  const fb = tocEntry(toc, a + 1, centered);
-  return Math.round(((fa + (fb - fa) * (pct - a)) / 256) * totalBytes);
-}
-
-/** Inverse of tocByteFor: the duration fraction the TOC places at byte `byte`. */
-export function tocFractionAt(
-  toc: Uint8Array,
-  totalBytes: number,
-  byte: number,
-  centered = true
-): number {
-  const x = (Math.min(Math.max(byte, 0), totalBytes) / totalBytes) * 256;
-  for (let a = 0; a < 100; a++) {
-    const fa = tocEntry(toc, a, centered);
-    const fb = tocEntry(toc, a + 1, centered);
-    if (x <= fb || a === 99) {
-      const t = fb > fa ? (x - fa) / (fb - fa) : 0;
-      return (a + Math.min(Math.max(t, 0), 1)) / 100;
-    }
-  }
-  return 1;
-}
-
 /** What a stream's first bytes tell us. */
 export interface StreamInfo {
   /** Byte offset of the first frame (the Xing frame, if any). */

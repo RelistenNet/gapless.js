@@ -200,7 +200,7 @@ export class StreamingTrack {
     };
   }
 
-  /** Fetch stats of runs' own Range streams (seeks past the download). */
+  /** Fetch stats of runs' own Range streams (frames evicted from the cache). */
   get seekFetch(): { bytes: number; requests: number; retries: number } {
     return this.pcm.seekFetch;
   }
@@ -237,11 +237,6 @@ export class StreamingTrack {
     return r.pcm.startFileTime + r.pcm.produced / this.rate;
   }
 
-  /** Whether the reported position is exact (false after a TOC-estimated seek, until corrected). */
-  get positionExact(): boolean {
-    return this.run?.pcm.exact ?? true;
-  }
-
   /** The file's start and end are trimmed sample-exactly. */
   get gaplessExact(): boolean {
     return this.pcm.gaplessExact;
@@ -275,7 +270,7 @@ export class StreamingTrack {
 
   /** The run starts (or continues) at this file time; null without one. */
   get runStartFileTime(): number | null {
-    return this.run?.pcm.placedFileTime ?? null;
+    return this.run?.pcm.startFileTime ?? null;
   }
 
   /**
@@ -297,11 +292,7 @@ export class StreamingTrack {
    * null for the file end), paused until play(). Begins downloading and
    * decoding; onReady fires once it could start at once.
    */
-  async prepare(
-    fileTime: number,
-    endFileTime: number | null,
-    opts: { exact?: boolean } = {}
-  ): Promise<void> {
+  async prepare(fileTime: number, endFileTime: number | null): Promise<void> {
     // The old run goes at once: until the new one is in place, nothing
     // should read the old one's position or readiness.
     this.stopRun();
@@ -313,7 +304,7 @@ export class StreamingTrack {
     run.pcm = this.pcm.start(
       fileTime,
       endFileTime,
-      { exact: !!opts.exact, preloadSec: this.holdSec },
+      { preloadSec: this.holdSec },
       {
         onData: () => this.onData(run),
         onEndChanged: () => {

@@ -47,23 +47,31 @@ function frame(fill: number): Uint8Array {
   return f;
 }
 
-/** `toc`: the Xing TOC's 100 entries (default: linear, right for this CBR file). */
+/**
+ * `toc`: the Xing TOC's 100 entries (default: linear, right for this CBR
+ * file). `noFrameCount`: a Xing header without its frame count, so the
+ * file's length is known only once all of it is indexed.
+ */
 function mp3(
   n: number,
-  toc: (i: number) => number = (i) => Math.floor((i / 100) * 256)
+  toc: (i: number) => number = (i) => Math.floor((i / 100) * 256),
+  { noFrameCount = false } = {}
 ): Uint8Array {
   const x = frame(0);
   let p = 36;
-  x.set([0x58, 0x69, 0x6e, 0x67, 0, 0, 0, 0x0f], p);
+  x.set([0x58, 0x69, 0x6e, 0x67, 0, 0, 0, noFrameCount ? 0x0e : 0x0f], p);
   p += 8;
   const u32 = (v: number) => [(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255];
-  x.set(u32(n), p);
-  x.set(u32(417 * (n + 1)), p + 4);
+  if (!noFrameCount) {
+    x.set(u32(n), p);
+    p += 4;
+  }
+  x.set(u32(417 * (n + 1)), p);
   x.set(
     Array.from({ length: 100 }, (_, i) => toc(i)),
-    p + 8
+    p + 4
   );
-  p += 112;
+  p += 108;
   x.set(
     [...'LAME3.99r'].map((c) => c.charCodeAt(0)),
     p
@@ -238,7 +246,7 @@ describe('StreamingTrack', () => {
     const file = mp3(20000);
     serve(file);
     const { t, events } = setup(file, { cacheBytes: 200 * 417 });
-    await t.prepare((15000 * 1152) / 44100, null, { exact: true });
+    await t.prepare((15000 * 1152) / 44100, null);
     await vi.waitFor(() => expect(events).toContain('ready'), { timeout: 3000 });
   });
 
@@ -249,7 +257,7 @@ describe('StreamingTrack', () => {
     serve(file);
     const { t, events } = setup(file);
     const end = (400 * 1152 - 1105 - 471) / 44100; // the track's exact duration
-    await t.prepare(end, null, { exact: true });
+    await t.prepare(end, null);
     t.play(null);
     await vi.waitFor(() => expect(events).toContain('ended'), { timeout: 2000 });
     expect(events.filter((e) => e === 'ended')).toHaveLength(1);
@@ -260,7 +268,7 @@ describe('StreamingTrack', () => {
     serve(file);
     const { t, events } = setup(file);
     const end = (400 * 1152 - 1105 - 471) / 44100;
-    await t.prepare(end, null, { exact: true });
+    await t.prepare(end, null);
     await vi.waitFor(() => expect(events).toContain('ready'));
     expect(events).not.toContain('ended');
     t.play(null);
@@ -288,10 +296,10 @@ describe('StreamingTrack', () => {
     serve(file);
     const source = new TrackSource({ url: 'x', retryDelays: [0], cacheBytes: 200 * 417 });
     const b = setup(file, { source });
-    await b.t.prepare(0, null, { exact: true });
+    await b.t.prepare(0, null);
     await vi.waitFor(() => expect(b.events).toContain('ready'));
     const a = setup(file, { source });
-    await a.t.prepare((15000 * 1152) / 44100, null, { exact: true });
+    await a.t.prepare((15000 * 1152) / 44100, null);
     await vi.waitFor(() => expect(a.events).toContain('ready'), { timeout: 3000 });
 
     // B still plays seamlessly from the start: what was evicted under it is
@@ -332,7 +340,7 @@ describe('StreamingTrack', () => {
       const file = mp3(400);
       serve(file);
       const { t, events } = setup(file);
-      await t.prepare(1, null, { exact: true });
+      await t.prepare(1, null);
       await vi.waitFor(() => expect(events).toContain('ready'));
       t.play(null);
       const first = nodes(c).find((n) => n.start.mock.calls.length)!;
@@ -391,7 +399,7 @@ describe('StreamingTrack', () => {
     serve(file);
     const playable = 400 * 1152 - 1105 - 471;
     const { c, t, events } = setup(file);
-    await t.prepare(0, playable / 44100, { exact: true });
+    await t.prepare(0, playable / 44100);
     t.play(null);
     await playOut(c, () => events.includes('ended'));
     expect(events).toContain('ended');
@@ -409,7 +417,7 @@ describe('StreamingTrack', () => {
     const file = mp3(20000);
     serve(file);
     const { c, t, src } = setup(file);
-    await t.prepare(0, null, { exact: true });
+    await t.prepare(0, null);
     const rate = 44100;
     const startIn = 300; // s
     t.play(
@@ -433,7 +441,7 @@ describe('StreamingTrack', () => {
     // An ahead target longer than what the preload downloaded (as with a
     // high-bitrate file), so the pump can't refill it from the preload.
     const { c, t, src } = setup(file, { aheadSec: 60 });
-    await t.prepare(0, null, { exact: true });
+    await t.prepare(0, null);
     const rate = 44100;
     const startIn = 300;
     t.play(
@@ -459,7 +467,7 @@ describe('StreamingTrack', () => {
     serve(file);
     const { c, t, src } = setup(file);
     parkPumpAtLimit(t);
-    await t.prepare(0, null, { exact: true });
+    await t.prepare(0, null);
     const rate = 44100;
     const startIn = 300;
     const now = (c as unknown as { currentTime: number }).currentTime;
@@ -481,7 +489,7 @@ describe('StreamingTrack', () => {
     serve(file);
     const { c, t, src, events } = setup(file);
     parkPumpAtLimit(t);
-    await t.prepare(0, null, { exact: true });
+    await t.prepare(0, null);
     const rate = 44100;
     const startIn = 300;
     t.play(
@@ -502,7 +510,7 @@ describe('StreamingTrack', () => {
     const file = mp3(400);
     serve(file);
     const { t, events } = setup(file);
-    await t.prepare(5, null, { exact: true });
+    await t.prepare(5, null);
     await vi.waitFor(() => expect(events).toContain('ready'));
     expect(t.currentFileTime).toBeCloseTo(5, 3);
     // A prepared run buffers what a start needs and a little more (≥ 3 s here).
@@ -569,59 +577,64 @@ describe('StreamingTrack', () => {
     expect(events.some((e) => e.startsWith('error:'))).toBe(true);
   });
 
-  it('a run started past the download by estimate moves to the shared download once it gets there', async () => {
-    // A clip deep into a long file starts from a TOC estimate, on its own Range
-    // stream, which fetches only what the decoder asks for. The shared download
-    // must keep going (the run's read position lets the cache evict behind it,
-    // or a full cache stops it), and once it reaches the run the run reads from
-    // it: it reads ahead, so playing doesn't wait on a request per range.
-    const file = mp3(20000);
-    serve(file);
-    const fetches = (globalThis.fetch as ReturnType<typeof vi.fn>).mock;
-    /** Requests made by the run's own stream (64 KB / 256 KB ranges past the landing). */
-    const runRequests = () =>
-      fetches.calls.filter(([, init]) => {
-        const m = /bytes=(\d+)-(\d+)/.exec(
-          (init as RequestInit & { headers: Record<string, string> }).headers.Range
-        )!;
-        const size = +m[2] - +m[1] + 1;
-        return +m[1] >= 14000 * 417 && (size === 64 * 1024 || size === 256 * 1024);
-      }).length;
-    const { c, t, src } = setup(file, { cacheBytes: 200 * 417 });
-    await t.prepare((15000 * 1152) / 44100, null);
-    t.play(null);
-    await vi.waitFor(() => expect(runRequests()).toBeGreaterThan(0), { timeout: 3000 });
-    await vi.waitFor(() => expect(src.downloadedTo).toBeGreaterThan(15000 * 417), {
-      timeout: 5000,
-    });
-    // Play on: the run now reads frames the shared download fetched, with no
-    // requests of its own.
-    await playOut(c, () => nodes(c).length >= 10);
-    const after = runRequests();
-    await playOut(c, () => nodes(c).length >= 40);
-    expect(runRequests()).toBe(after);
-    expect(src.downloadedTo).toBeGreaterThan(15100 * 417);
-  });
-
-  it('moving to the shared download after a corrected landing skips and repeats no frame', async () => {
-    // A TOC that's off (as a VBR file's is): the estimate lands on the wrong
-    // frame number, corrected once the download gets there. The frames the
-    // decoder gets must run on, byte after byte, across the move.
+  it('a clip deep into a file waits for the download and plays exactly, start to end', async () => {
+    // No TOC estimate: a start past the download waits for the in-order
+    // download to get there (the cache evicting behind it), then plays from
+    // the exact sample to the exact end. The TOC here is off, as a VBR
+    // file's is; it plays no part.
     const file = mp3(20000, (i) => Math.min(255, Math.floor((i / 100) ** 1.3 * 256)));
     serve(file);
-    const offsets: number[] = [];
-    (globalThis as { __offsets?: number[] }).__offsets = offsets;
-    const { c, t, src } = setup(file, { cacheBytes: 200 * 417 });
-    await t.prepare((15000 * 1152) / 44100, null);
+    const fetches = (globalThis.fetch as ReturnType<typeof vi.fn>).mock;
+    const { c, t, events } = setup(file, { cacheBytes: 200 * 417 });
+    const startSec = (15000 * 1152) / 44100;
+    const endSec = startSec + 6;
+    await t.prepare(startSec, endSec);
     t.play(null);
-    await vi.waitFor(() => expect(src.downloadedTo).toBeGreaterThan(14500 * 417), {
-      timeout: 5000,
-    });
-    await playOut(c, () => nodes(c).length >= 40);
-    delete (globalThis as { __offsets?: number[] }).__offsets;
-    // The TOC put it at frame 15000; it really landed well before.
-    expect(offsets[0]).toBeLessThan(14500 * 417);
-    expect(offsets.length).toBeGreaterThan(200);
-    for (let k = 1; k < offsets.length; k++) expect(offsets[k] - offsets[k - 1]).toBe(417);
+    await vi.waitFor(() => expect(nodes(c).length).toBeGreaterThan(0), { timeout: 5000 });
+    await playOut(c, () => events.includes('ended'));
+    expect(events).toContain('ended');
+    // Only the shared download fetched: the run made no requests of its own.
+    expect(
+      (t as unknown as { pcm: { seekFetch: { requests: number } } }).pcm.seekFetch.requests
+    ).toBe(0);
+    expect(fetches.calls.length).toBeGreaterThan(5);
+    const out: number[] = [];
+    for (const n of nodes(c).filter((x) => x.start.mock.calls.length)) {
+      for (const v of (
+        n.buffer as unknown as { getChannelData(i: number): Float32Array }
+      ).getChannelData(0))
+        out.push(v);
+    }
+    // Each sample is its frame's index: from the start's frame, on and on, to the end's.
+    const startRaw = Math.round(startSec * 44100) + 1105;
+    const endRaw = Math.round(endSec * 44100) + 1105;
+    expect(out[0]).toBe(Math.floor(startRaw / 1152));
+    for (let i = 1; i < out.length; i++) {
+      const step = out[i] - out[i - 1];
+      if (step !== 0 && step !== 1)
+        throw new Error(`frame ${out[i - 1]} → ${out[i]} at sample ${i}`);
+    }
+    expect(out.length).toBe(endRaw - startRaw);
+    expect(out.at(-1)).toBe(Math.floor((endRaw - 1) / 1152));
   }, 15000);
+
+  it("trims a file's end padding when a clip end past it turns out to be the file end", async () => {
+    // No frame count: the length is learned once all of it is indexed. A clip
+    // end past it is then the file's end, whose LAME padding must go, not a
+    // cut inside the file (which keeps it).
+    const file = mp3(400, undefined, { noFrameCount: true });
+    serve(file);
+    const { c, t, events } = setup(file);
+    await t.prepare(0, 20); // the file is ~10.4 s
+    t.play(null);
+    await playOut(c, () => events.includes('ended'));
+    expect(events).toContain('ended');
+    let total = 0;
+    for (const n of nodes(c).filter((x) => x.start.mock.calls.length)) {
+      total += (n.buffer as unknown as { length: number }).length;
+    }
+    // 400 frames, minus the start trim (LAME 576 + decoder 529) and the end
+    // padding (LAME 1000 - decoder 529).
+    expect(total).toBe(400 * 1152 - 1105 - 471);
+  });
 });
