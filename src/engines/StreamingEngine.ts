@@ -367,9 +367,13 @@ export class StreamingEngine implements PlaybackEngine {
   }
 
   /** The current run can start at once (or is already playing). */
+  /**
+   * The run has audio to start with (onReady): a prepared one buffered, or a
+   * playing one started. Not a play() still waiting for its start to download
+   * (a clip deep into a long file): that's LOADING, so an app can show it.
+   */
   get ready(): boolean {
-    const p = this._player;
-    return !!p && (p.readyNotified || (this._playing && p.isPlaying));
+    return !!this._player?.readyNotified;
   }
 
   get loadingState(): WebAudioLoadingState {
