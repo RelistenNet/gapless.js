@@ -85,7 +85,11 @@ function mp3(
   return out;
 }
 
-/** Serve `file` by Range; `gate` holds requests past a byte until released. */
+/**
+ * Serve `file` by Range (an open-ended `bytes=N-` too), streamed in 64 KB
+ * pieces; `gate` holds the data past a byte until released, as a slow link
+ * holds back a response mid-way.
+ */
 function serve(file: Uint8Array) {
   const gate = { from: Infinity, release: () => {} };
   let held: (() => void)[] = [];
@@ -98,12 +102,24 @@ function serve(file: Uint8Array) {
   vi.stubGlobal(
     'fetch',
     vi.fn(async (_u: string, init?: RequestInit) => {
-      const m = /bytes=(\d+)-(\d+)/.exec((init!.headers as Record<string, string>).Range)!;
+      const m = /bytes=(\d+)-(\d*)/.exec((init!.headers as Record<string, string>).Range)!;
       const a = +m[1];
-      if (a >= gate.from) await new Promise<void>((r) => held.push(r));
-      const b = Math.min(+m[2], file.length - 1);
+      const b = m[2] ? Math.min(+m[2], file.length - 1) : file.length - 1;
       if (a >= file.length) return new Response(null, { status: 416 });
-      return new Response(file.slice(a, b + 1), { status: 206 });
+      let o = a;
+      const body = new ReadableStream<Uint8Array>({
+        async pull(ctl) {
+          if (o > b) return ctl.close();
+          if (o >= gate.from) await new Promise<void>((r) => held.push(r));
+          const end = Math.min(b + 1, o + 64 * 1024, gate.from > o ? gate.from : b + 1);
+          ctl.enqueue(file.slice(o, end));
+          o = end;
+        },
+      });
+      return new Response(body, {
+        status: 206,
+        headers: { 'Content-Range': `bytes ${a}-${b}/${file.length}` },
+      });
     })
   );
   return gate;
@@ -565,9 +581,9 @@ describe('StreamingTrack', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (_u: string, init?: RequestInit) => {
-        const m = /bytes=(\d+)-(\d+)/.exec((init!.headers as Record<string, string>).Range)!;
+        const m = /bytes=(\d+)-(\d*)/.exec((init!.headers as Record<string, string>).Range)!;
         if (+m[1] > 0) throw new TypeError('offline');
-        return new Response(file.slice(0, +m[2] + 1), { status: 206 });
+        return new Response(file.slice(0, m[2] ? +m[2] + 1 : file.length), { status: 206 });
       })
     );
     const { c, t, events } = setup(file);
@@ -597,7 +613,13 @@ describe('StreamingTrack', () => {
     expect(
       (t as unknown as { pcm: { seekFetch: { requests: number } } }).pcm.seekFetch.requests
     ).toBe(0);
-    expect(fetches.calls.length).toBeGreaterThan(5);
+    // The head, then the rest of the file in one open-ended request (each
+    // request to a slow origin costs its time to first byte).
+    expect(
+      fetches.calls.map(
+        ([, init]) => (init as RequestInit & { headers: Record<string, string> }).headers.Range
+      )
+    ).toEqual(['bytes=0-262143', 'bytes=262144-']);
     const out: number[] = [];
     for (const n of nodes(c).filter((x) => x.start.mock.calls.length)) {
       for (const v of (

@@ -49,7 +49,15 @@ export function shouldSkipTag(
  * with a Range request as soon as its size is known.
  */
 const HEAD_RANGE = 256 * 1024;
-const DOWNLOAD_RANGE = 1024 * 1024;
+/**
+ * After the head, the rest in one open-ended request: a cache miss at the
+ * audio proxy forwards each request to archive.org, ~1.3 s to first byte
+ * every time, so 1 MB ranges capped the download near 0.6 MB/s on any link.
+ * Not reading holds it back (the cache cap, a preload's limit). Opened only
+ * when the download goes past the head: a preloading track stays at its
+ * small first request, with no connection held open.
+ */
+const DOWNLOAD_RANGE = Infinity;
 /** Default compressed-byte cache: ~23 min at 190 kbit/s. */
 export const DEFAULT_CACHE_BYTES = 32 * 1024 * 1024;
 
@@ -158,26 +166,34 @@ export class TrackSource {
   }
 
   /** Fetch and parse the start of the file. Throws StreamingUnsupportedError if streaming can't play it. */
-  open(): Promise<StreamInfo> {
-    this.opening ??= this.readHead();
+  /**
+   * `toEnd`: about to play, so read the whole file in one request from the
+   * start (one time to first byte, not two). Otherwise (a preload) the first
+   * request is just the head, so a track that may never play holds nothing
+   * open; the rest comes in one request once it's let past that. The first
+   * caller decides for a shared source.
+   */
+  open({ toEnd = false }: { toEnd?: boolean } = {}): Promise<StreamInfo> {
+    this.opening ??= this.readHead(toEnd);
     return this.opening;
   }
 
-  private newStream(start: number): RangeStream {
+  /** `toEnd`: one open-ended request from `start`, no head first (see open). */
+  private newStream(start: number, toEnd = false): RangeStream {
     return new RangeStream(
       this.url,
       start,
       this.abort.signal,
       this.fetch,
-      [HEAD_RANGE, DOWNLOAD_RANGE],
+      toEnd ? [DOWNLOAD_RANGE] : [HEAD_RANGE, DOWNLOAD_RANGE],
       this.retryDelays
     );
   }
 
-  private async readHead(): Promise<StreamInfo> {
+  private async readHead(toEnd: boolean): Promise<StreamInfo> {
     let start = 0;
     let head: Uint8Array = new Uint8Array(0);
-    let stream = this.newStream(0);
+    let stream = this.newStream(0, toEnd);
     // The first response's timing, to decide whether to read through an ID3
     // tag or skip it with a new request (see shouldSkipTag).
     const t0 = performance.now();
@@ -209,11 +225,12 @@ export class TrackSource {
         } else bytesAfterFirst += v.length;
       }
       // An ID3 tag: read through it, or skip to the audio with a new request,
-      // whichever gets there sooner (a tag bigger than this read, always skip).
+      // whichever gets there sooner (a tag bigger than a head-sized read,
+      // always skip: that request ends before the audio).
       if (start === 0 && head.length >= 10) {
         const id3 = id3v2Size(head);
         if (
-          id3 > HEAD_RANGE ||
+          (!toEnd && id3 > HEAD_RANGE) ||
           (id3 > head.length &&
             firstAt !== null &&
             shouldSkipTag(id3 - head.length, bytesAfterFirst, performance.now() - firstAt, ttfb))
@@ -222,7 +239,7 @@ export class TrackSource {
           this.debug(`streaming: skipping ${id3} bytes of ID3v2`);
           start = id3;
           head = new Uint8Array(0);
-          stream = this.newStream(id3);
+          stream = this.newStream(id3, toEnd);
           continue;
         }
       }
@@ -251,7 +268,12 @@ export class TrackSource {
         return info;
       }
       if (!v) throw new StreamingUnsupportedError('file ended before the first MP3 frame');
-      if (head.length > 512 * 1024) throw new StreamingUnsupportedError('no MP3 frame found');
+      // Past any ID3 tag (read through, cover art can be big): that much with
+      // no frame isn't an MP3.
+      const tag = start === 0 && head.length >= 10 ? id3v2Size(head) : 0;
+      if (head.length - tag > 512 * 1024) {
+        throw new StreamingUnsupportedError('no MP3 frame found');
+      }
     }
   }
 

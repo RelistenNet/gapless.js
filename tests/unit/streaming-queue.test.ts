@@ -136,7 +136,7 @@ describe("playbackMethod 'STREAMING'", () => {
     let finish!: () => void;
     const real = p.prepare.bind(p);
     p.prepare = vi.fn(
-      (at: number, clipEnd: number | null, opts?: { exact?: boolean }) =>
+      (at: number, clipEnd: number | null, opts?: { playing?: boolean }) =>
         new Promise<void>((resolve) => {
           finish = () => {
             void real(at, clipEnd, opts);

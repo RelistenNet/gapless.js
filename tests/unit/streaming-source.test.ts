@@ -97,10 +97,10 @@ function serve(
       throw new TypeError('network error');
     }
     if (opts.status) return new Response(null, { status: opts.status });
-    const m = /bytes=(\d+)-(\d+)/.exec(range);
+    const m = /bytes=(\d+)-(\d*)/.exec(range);
     if (!m || opts.ranges === false) return new Response(file.slice(), { status: 200 });
     const a = +m[1];
-    let b = Math.min(+m[2], file.length - 1);
+    let b = m[2] ? Math.min(+m[2], file.length - 1) : file.length - 1;
     if (opts.cap) b = Math.min(b, a + opts.cap - 1);
     if (a >= file.length) return new Response(null, { status: 416 });
     const headers: Record<string, string> = {};
@@ -238,9 +238,9 @@ describe('TrackSource', () => {
       vi.fn(async (_url: string, init?: RequestInit) => {
         const range = (init!.headers as Record<string, string>).Range;
         calls.push(range);
-        const m = /bytes=(\d+)-(\d+)/.exec(range)!;
+        const m = /bytes=(\d+)-(\d*)/.exec(range)!;
         const a = +m[1];
-        const b = Math.min(+m[2], file.length - 1);
+        const b = m[2] ? Math.min(+m[2], file.length - 1) : file.length - 1;
         await new Promise((r) => setTimeout(r, ttfbMs));
         const body = file.slice(a, b + 1);
         let o = 0;
@@ -278,8 +278,62 @@ describe('TrackSource', () => {
     expect(calls).toEqual(['bytes=0-262143']);
   });
 
+  it('opened to play, reads the whole file in one request', async () => {
+    const { calls } = serve(mp3(2000), { contentRange: 'total' });
+    const src = new TrackSource({ url: 'x' });
+    await src.open({ toEnd: true });
+    src.allowUpTo(Infinity);
+    await vi.waitFor(() => expect(src.complete).toBe(true));
+    expect(src.index.count).toBe(2000);
+    expect(calls).toEqual(['bytes=0-']);
+  });
+
+  it('opened to play, reads through cover art in the same request when it has it', async () => {
+    // A 280 KB tag (phish.in files carry cover art): already arriving in the
+    // open request, so no second request (and its time to first byte).
+    const { calls } = serve(mp3(200, 280_000));
+    const src = new TrackSource({ url: 'x' });
+    const info = await src.open({ toEnd: true });
+    expect(info.audioOffset).toBe(280_000 + 417);
+    expect(calls).toEqual(['bytes=0-']);
+  });
+
+  it('opened to play, reads through a tag bigger than the head limit when that is quicker', async () => {
+    // 1 MB of cover art, streamed in 64 KB pieces as fast as they're read:
+    // reading on beats a new request, and the tag's bytes don't count toward
+    // the "no frame in the first 512 KB" limit.
+    const file = mp3(200, 1024 * 1024);
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const range = (init!.headers as Record<string, string>).Range;
+        calls.push(range);
+        const a = +/bytes=(\d+)-/.exec(range)![1];
+        // A first byte that takes a while: a new request costs that again.
+        await new Promise((r) => setTimeout(r, 100));
+        let o = a;
+        const body = new ReadableStream<Uint8Array>({
+          pull(ctl) {
+            if (o >= file.length) return ctl.close();
+            ctl.enqueue(file.slice(o, o + 64 * 1024));
+            o += 64 * 1024;
+          },
+        });
+        return new Response(body, {
+          status: 206,
+          headers: { 'Content-Range': `bytes ${a}-${file.length - 1}/${file.length}` },
+        });
+      })
+    );
+    const src = new TrackSource({ url: 'x' });
+    const info = await src.open({ toEnd: true });
+    expect(info.audioOffset).toBe(1024 * 1024 + 417);
+    expect(calls).toEqual(['bytes=0-']); // read through, not skipped
+  });
+
   it('downloads only what a preloading track needs until allowed further', async () => {
-    serve(mp3(2000));
+    const { calls } = serve(mp3(2000), { contentRange: 'total' });
     const src = new TrackSource({ url: 'x' });
     await src.open();
     src.allowUpTo(100);
@@ -289,6 +343,8 @@ describe('TrackSource', () => {
     src.allowUpTo(Infinity);
     await vi.waitFor(() => expect(src.complete).toBe(true));
     expect(src.index.count).toBe(2000);
+    // Its head, then (once let past it) the rest in one request.
+    expect(calls).toEqual(['bytes=0-262143', 'bytes=262144-']);
   });
 
   it('evicts frames playback has passed when the cache is full', async () => {

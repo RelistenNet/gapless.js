@@ -1,6 +1,8 @@
 // ---------------------------------------------------------------------------
 // Sequential byte stream over HTTP Range requests, pulled by the consumer.
-// Not calling read() is the backpressure: at most one range is in flight.
+// Not calling read() is the backpressure: at most one request is in flight,
+// and an open-ended one (size Infinity) is held back by the connection
+// itself (the browser stops taking data it isn't asked for).
 // Network errors (and 408/429/5xx) are retried with backoff, resuming at the
 // byte where the stream stopped; after the last retry read() throws.
 // ---------------------------------------------------------------------------
@@ -46,8 +48,10 @@ export class RangeStream {
   private failures = 0;
 
   /**
-   * `sizes`: bytes per range request; the last entry repeats. A small first
-   * range gets the first frames sooner on a slow link.
+   * `sizes`: bytes per range request; the last entry repeats. Infinity: one
+   * open-ended request for the rest of the file (`bytes=N-`), so a slow
+   * origin's time to first byte (archive.org: ~1.3 s) is paid once, not per
+   * range.
    */
   constructor(
     url: string,
@@ -134,7 +138,9 @@ export class RangeStream {
     const size = this.sizes[Math.min(this.n++, this.sizes.length - 1)];
     this.stats.requests++;
     const res = await fetch(this.url, {
-      headers: { Range: `bytes=${this.pos}-${this.pos + size - 1}` },
+      headers: {
+        Range: isFinite(size) ? `bytes=${this.pos}-${this.pos + size - 1}` : `bytes=${this.pos}-`,
+      },
       signal: this.signal,
     });
     if (res.status === 416) {

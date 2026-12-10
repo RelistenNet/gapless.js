@@ -292,11 +292,16 @@ export class StreamingTrack {
    * null for the file end), paused until play(). Begins downloading and
    * decoding; onReady fires once it could start at once.
    */
-  async prepare(fileTime: number, endFileTime: number | null): Promise<void> {
+  async prepare(
+    fileTime: number,
+    endFileTime: number | null,
+    opts: { playing?: boolean } = {}
+  ): Promise<void> {
     // The old run goes at once: until the new one is in place, nothing
     // should read the old one's position or readiness.
     this.stopRun();
-    await this.pcm.open();
+    // About to play: the file in one request (a preload: just its head first).
+    await this.pcm.open({ toEnd: !!opts.playing });
     if (this.destroyed) return;
     this.stopRun(); // another prepare() may have started one meanwhile
     const run = new Run();
