@@ -278,8 +278,28 @@ describe('TrackSource', () => {
     expect(calls).toEqual(['bytes=0-262143']);
   });
 
+  it('opened to play, reads the whole file in one request', async () => {
+    const { calls } = serve(mp3(2000), { contentRange: 'total' });
+    const src = new TrackSource({ url: 'x' });
+    await src.open({ toEnd: true });
+    src.allowUpTo(Infinity);
+    await vi.waitFor(() => expect(src.complete).toBe(true));
+    expect(src.index.count).toBe(2000);
+    expect(calls).toEqual(['bytes=0-']);
+  });
+
+  it('opened to play, reads through cover art in the same request when it has it', async () => {
+    // A 280 KB tag (phish.in files carry cover art): already arriving in the
+    // open request, so no second request (and its time to first byte).
+    const { calls } = serve(mp3(200, 280_000));
+    const src = new TrackSource({ url: 'x' });
+    const info = await src.open({ toEnd: true });
+    expect(info.audioOffset).toBe(280_000 + 417);
+    expect(calls).toEqual(['bytes=0-']);
+  });
+
   it('downloads only what a preloading track needs until allowed further', async () => {
-    serve(mp3(2000));
+    const { calls } = serve(mp3(2000), { contentRange: 'total' });
     const src = new TrackSource({ url: 'x' });
     await src.open();
     src.allowUpTo(100);
@@ -289,6 +309,8 @@ describe('TrackSource', () => {
     src.allowUpTo(Infinity);
     await vi.waitFor(() => expect(src.complete).toBe(true));
     expect(src.index.count).toBe(2000);
+    // Its head, then (once let past it) the rest in one request.
+    expect(calls).toEqual(['bytes=0-262143', 'bytes=262144-']);
   });
 
   it('evicts frames playback has passed when the cache is full', async () => {

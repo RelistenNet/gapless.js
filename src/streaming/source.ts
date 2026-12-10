@@ -166,26 +166,34 @@ export class TrackSource {
   }
 
   /** Fetch and parse the start of the file. Throws StreamingUnsupportedError if streaming can't play it. */
-  open(): Promise<StreamInfo> {
-    this.opening ??= this.readHead();
+  /**
+   * `toEnd`: about to play, so read the whole file in one request from the
+   * start (one time to first byte, not two). Otherwise (a preload) the first
+   * request is just the head, so a track that may never play holds nothing
+   * open; the rest comes in one request once it's let past that. The first
+   * caller decides for a shared source.
+   */
+  open({ toEnd = false }: { toEnd?: boolean } = {}): Promise<StreamInfo> {
+    this.opening ??= this.readHead(toEnd);
     return this.opening;
   }
 
-  private newStream(start: number): RangeStream {
+  /** `toEnd`: one open-ended request from `start`, no head first (see open). */
+  private newStream(start: number, toEnd = false): RangeStream {
     return new RangeStream(
       this.url,
       start,
       this.abort.signal,
       this.fetch,
-      [HEAD_RANGE, DOWNLOAD_RANGE],
+      toEnd ? [DOWNLOAD_RANGE] : [HEAD_RANGE, DOWNLOAD_RANGE],
       this.retryDelays
     );
   }
 
-  private async readHead(): Promise<StreamInfo> {
+  private async readHead(toEnd: boolean): Promise<StreamInfo> {
     let start = 0;
     let head: Uint8Array = new Uint8Array(0);
-    let stream = this.newStream(0);
+    let stream = this.newStream(0, toEnd);
     // The first response's timing, to decide whether to read through an ID3
     // tag or skip it with a new request (see shouldSkipTag).
     const t0 = performance.now();
@@ -217,11 +225,12 @@ export class TrackSource {
         } else bytesAfterFirst += v.length;
       }
       // An ID3 tag: read through it, or skip to the audio with a new request,
-      // whichever gets there sooner (a tag bigger than this read, always skip).
+      // whichever gets there sooner (a tag bigger than a head-sized read,
+      // always skip: that request ends before the audio).
       if (start === 0 && head.length >= 10) {
         const id3 = id3v2Size(head);
         if (
-          id3 > HEAD_RANGE ||
+          (!toEnd && id3 > HEAD_RANGE) ||
           (id3 > head.length &&
             firstAt !== null &&
             shouldSkipTag(id3 - head.length, bytesAfterFirst, performance.now() - firstAt, ttfb))
@@ -230,7 +239,7 @@ export class TrackSource {
           this.debug(`streaming: skipping ${id3} bytes of ID3v2`);
           start = id3;
           head = new Uint8Array(0);
-          stream = this.newStream(id3);
+          stream = this.newStream(id3, toEnd);
           continue;
         }
       }

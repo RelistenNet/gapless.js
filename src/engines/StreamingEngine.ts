@@ -156,7 +156,7 @@ export class StreamingEngine implements PlaybackEngine {
       if (this._preparing === gen) this._preparing = null;
     };
     // A start past the download waits for it to get there (exact, always).
-    return player.prepare(at, t.clipEnd).then(
+    return player.prepare(at, t.clipEnd, { playing: this._playing }).then(
       () => {
         done();
         if (gen !== this._gen || this._dead) return;

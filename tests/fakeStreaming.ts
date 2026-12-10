@@ -131,7 +131,7 @@ export class FakePlayer {
     return this._clipEnd === null ? d : Math.min(this._clipEnd, d);
   }
 
-  prepare(at: number, clipEnd: number | null, _opts?: { exact?: boolean }): Promise<void> {
+  prepare(at: number, clipEnd: number | null, _opts?: { playing?: boolean }): Promise<void> {
     this.calls.push({ op: 'prepare', arg: at });
     if (this.failNextPrepare) {
       const e = this.failNextPrepare;

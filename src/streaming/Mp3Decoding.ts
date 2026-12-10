@@ -197,8 +197,8 @@ export class Mp3Decoding implements PcmSource {
     return this.source.info?.xing?.encoderDelay != null;
   }
 
-  async open(): Promise<void> {
-    await this.source.open();
+  async open(opts: { toEnd?: boolean } = {}): Promise<void> {
+    await this.source.open(opts);
   }
 
   start(

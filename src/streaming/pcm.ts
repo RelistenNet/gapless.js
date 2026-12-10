@@ -59,7 +59,8 @@ export interface PcmRun {
 
 export interface PcmSource {
   /** Read what the file is (format, rate, length). Before start(). */
-  open(): Promise<void>;
+  /** Open the file (its first bytes). `toEnd`: about to play (see TrackSource.open). */
+  open(opts?: { toEnd?: boolean }): Promise<void>;
   /**
    * Begin decoding a run at `fileTime`, stopping before `endFileTime` (a clip
    * end, or null for the file end). A start past the download waits for it
