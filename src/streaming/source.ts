@@ -49,7 +49,15 @@ export function shouldSkipTag(
  * with a Range request as soon as its size is known.
  */
 const HEAD_RANGE = 256 * 1024;
-const DOWNLOAD_RANGE = 1024 * 1024;
+/**
+ * After the head, the rest in one open-ended request: a cache miss at the
+ * audio proxy forwards each request to archive.org, ~1.3 s to first byte
+ * every time, so 1 MB ranges capped the download near 0.6 MB/s on any link.
+ * Not reading holds it back (the cache cap, a preload's limit). Opened only
+ * when the download goes past the head: a preloading track stays at its
+ * small first request, with no connection held open.
+ */
+const DOWNLOAD_RANGE = Infinity;
 /** Default compressed-byte cache: ~23 min at 190 kbit/s. */
 export const DEFAULT_CACHE_BYTES = 32 * 1024 * 1024;
 

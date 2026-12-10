@@ -97,10 +97,10 @@ function serve(
       throw new TypeError('network error');
     }
     if (opts.status) return new Response(null, { status: opts.status });
-    const m = /bytes=(\d+)-(\d+)/.exec(range);
+    const m = /bytes=(\d+)-(\d*)/.exec(range);
     if (!m || opts.ranges === false) return new Response(file.slice(), { status: 200 });
     const a = +m[1];
-    let b = Math.min(+m[2], file.length - 1);
+    let b = m[2] ? Math.min(+m[2], file.length - 1) : file.length - 1;
     if (opts.cap) b = Math.min(b, a + opts.cap - 1);
     if (a >= file.length) return new Response(null, { status: 416 });
     const headers: Record<string, string> = {};
@@ -238,9 +238,9 @@ describe('TrackSource', () => {
       vi.fn(async (_url: string, init?: RequestInit) => {
         const range = (init!.headers as Record<string, string>).Range;
         calls.push(range);
-        const m = /bytes=(\d+)-(\d+)/.exec(range)!;
+        const m = /bytes=(\d+)-(\d*)/.exec(range)!;
         const a = +m[1];
-        const b = Math.min(+m[2], file.length - 1);
+        const b = m[2] ? Math.min(+m[2], file.length - 1) : file.length - 1;
         await new Promise((r) => setTimeout(r, ttfbMs));
         const body = file.slice(a, b + 1);
         let o = 0;
