@@ -265,7 +265,9 @@ The `playbackMethod` option controls how audio is rendered:
 | Value                   | Behavior                                                                         | Use case                                               |
 | ----------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------ |
 | `'STREAMING'` (default) | Decodes each MP3 as it downloads and plays it on Web Audio from the first sample | Gapless and crossfaded playback of remote MP3s         |
-| `'HTML5_ONLY'`          | `<audio>` elements only, no Web Audio                                            | When Web Audio is unavailable or unwanted; not gapless |
+| `'HTML5_ONLY'`          | One `<audio>` element for the whole queue, no Web Audio                          | When Web Audio is unavailable or unwanted; not gapless |
+
+`HTML5_ONLY` plays the whole queue on one `<audio>` element. iOS Safari lets the element a tap started keep playing whatever it's given, but refuses a new one that starts by itself, so this is what carries playback from track to track with the screen locked. Once a track has played for 5 seconds, the next `preloadNumTracks` files (up to 100 MB each) download whole, and each plays from its copy with no request to wait for. That needs CORS; a file that can't be downloaded ahead plays from the network. Set `preloadNumTracks: 0` to download nothing ahead. In the background, `onProgress` follows the element's own clock: a few times a second, or less.
 
 STREAMING needs the files to be MP3, served with CORS headers and `Range` support. A file that isn't plays on an `<audio>` element instead (with an `onDebug` note), and the transitions into and out of it are cuts rather than gapless. Files with a LAME header join sample-exactly; without one, a join can be off by a few milliseconds. STREAMING plays at rate 1: `playbackRate` and `setPlaybackRate` are ignored. `onBuffering` reports when the current track runs out of audio on a slow connection, and when it resumes.
 

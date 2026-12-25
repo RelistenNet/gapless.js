@@ -260,7 +260,9 @@ describe('Queue callbacks', () => {
       onError,
       playbackMethod: 'HTML5_ONLY',
     });
+    q.play();
     // Trigger the onerror handler directly
+    Object.assign(audioOf(q, 0), { error: { code: 4, message: '' } });
     audioOf(q, 0).onerror?.(new Event('error'));
     expect(onError).toHaveBeenCalledOnce();
   });
@@ -461,7 +463,7 @@ describe('Queue onTrackEnded resets finished track', () => {
     expect(internal(q)._tracks[0].currentTime).toBe(0);
   });
 
-  it('finished HTML5_ONLY track rewinds its element', async () => {
+  it('finished HTML5_ONLY track goes back to its start', async () => {
     const q = new Queue({
       tracks: ['a.mp3', 'b.mp3'],
       playbackMethod: 'HTML5_ONLY',
@@ -472,8 +474,9 @@ describe('Queue onTrackEnded resets finished track', () => {
     await flush();
 
     expect(q.currentTrackIndex).toBe(1);
-    expect(audioOf(q, 0).currentTime).toBe(0);
-    expect(audioOf(q, 1).currentTime).toBe(0);
+    expect(internal(q)._tracks[0].currentTime).toBe(0);
+    // The element is the next track's now.
+    expect(audioOf(q, 0).src).toBe('b.mp3');
     expect(q.tracks[0].machineState).toBe('idle');
   });
 });

@@ -65,6 +65,7 @@ function queueRef(): TrackQueueRef {
 describe('TrackInfo.buffered: <audio> element', () => {
   it("is the element's buffered ranges, clip-relative", () => {
     const t = new Track({ trackUrl: 'a.mp3', queue: queueRef(), start: 30, end: 90 });
+    t.play();
     (t.audio as unknown as { buffered: unknown }).buffered = {
       length: 2,
       start: (i: number) => [20, 70][i],

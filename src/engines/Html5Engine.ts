@@ -1,23 +1,29 @@
 // ---------------------------------------------------------------------------
 // Html5Engine — plays a Track on a plain <audio> element.
 //
-// For HTML5_ONLY, and for a file the streaming engine can't play (see
-// Track._fallBack). The element is not routed through the AudioContext (a
+// For HTML5_ONLY, where the queue's tracks share one element (AudioSlot), and
+// for a file the streaming engine can't play (see Track._fallBack), on an
+// element of its own. The element is not routed through the AudioContext (a
 // file that failed CORS would be silent there), so it has no exact end time
 // and can't fade: the queue moves on when it ends, with a small gap.
 // ---------------------------------------------------------------------------
 
 import type { Track } from '../Track';
+import { AudioSlot } from './AudioSlot';
+import type { AudioSlotOwner } from './AudioSlot';
 import type { PlaybackEngine } from './engine';
+import { FilePreload } from './FilePreload';
 import type { StreamingTrackInfo, WebAudioLoadingState } from '../types';
 import { fromTimeRanges, toClipRanges } from '../utils/ranges';
 import type { TimeRange } from '../utils/ranges';
 
 const HAVE_METADATA = 1;
 
-export class Html5Engine implements PlaybackEngine {
+/** Seconds a track plays before the next one downloads, so they don't compete at its start. */
+const SETTLE_SECONDS = 5;
+
+export class Html5Engine implements PlaybackEngine, AudioSlotOwner {
   readonly kind = 'HTML5' as const;
-  readonly audio: HTMLAudioElement;
 
   private _playing = false;
   /** Played since its last reset: the element's position is the track's. */
@@ -27,74 +33,123 @@ export class Html5Engine implements PlaybackEngine {
   private _seekPending = false;
   /** Played to the end (or the clip end) since it was last started. */
   private _ended = false;
-  /** A release took the element's src; _attachSrc gives it back on next use. */
-  private _srcDetached = false;
+  /** The file's duration, kept when the element goes to another track. */
+  private _fileDuration = NaN;
+  /** Counts play() calls, so a promise from an earlier one is ignored. */
+  private _plays = 0;
+  /** The file downloaded ahead (shared element only). */
+  private _file: FilePreload | null = null;
+  /** Played SETTLE_SECONDS from _settleFrom, since it was last reset. */
+  private _settled = false;
+  private _settleFrom = 0;
   /** Buffering ahead of play (see preload). */
   private _primed = false;
   /** Aborted on reset, to drop pending loadedmetadata seeks. */
   private _seekAbort = new AbortController();
 
+  private readonly _slot: AudioSlot;
+
   /**
-   * `prime`: preload() buffers the element ahead of play. For a track that
-   * fell back from streaming (it was to be ready, and now starts cold
-   * otherwise); not in HTML5_ONLY, which preloads nothing.
+   * With `shared`, the queue's one element, taken when this track plays;
+   * preload() downloads the file for it. Without (a track that fell back from
+   * streaming), an element of its own, which preload() buffers.
    */
   constructor(
     private readonly track: Track,
-    volume: number,
-    private readonly prime = false
+    private readonly shared: AudioSlot | null = null
   ) {
-    const a = new Audio();
-    a.preload = 'none';
-    a.src = track.sourceUrl;
-    a.volume = volume;
-    a.controls = false;
-    a.onerror = () => {
-      const code = a.error?.code;
-      if (code === 1) return; // aborted: we released it
-      const msg = a.error?.message ?? 'unknown';
-      track.queueRef.onError(
-        new Error(`HTML5 audio error on track ${track.key} (code ${code}): ${msg}`)
-      );
-    };
-    a.onended = () => {
-      if (!this._started) return;
-      this._playing = false;
-      this._ended = true;
-      track._engineEnded();
-    };
-    // The element has no exact stop time, so a clip ending before the file
-    // does is ended by polling: tick() from the progress loop, plus
-    // timeupdate for background tabs (where rAF doesn't run).
-    if (track.clipEnd !== null) a.ontimeupdate = () => this.tick();
-    this.audio = a;
+    this._slot = shared ?? new AudioSlot();
   }
+
+  /** The element it plays on: the queue's, whichever track has it, or its own. */
+  get audio(): HTMLAudioElement {
+    return this._slot.element;
+  }
+
+  private get _owns(): boolean {
+    return this._slot.isOwnedBy(this);
+  }
+
+  // ---- Element events ----------------------------------------------------------
+
+  onElementEnded(): void {
+    if (!this._started) return;
+    this._playing = false;
+    this._ended = true;
+    this.track._engineEnded();
+  }
+
+  onElementError(error: MediaError): void {
+    if (error.code === 1) return; // aborted: we released it
+    if (this._file?.url) {
+      // The downloaded copy won't play: the original, from the same place.
+      const at = this.currentTime;
+      const playing = this._playing;
+      this.track.queueRef.onDebug(`[${this.track.key}] preloaded copy failed (code ${error.code})`);
+      this._release();
+      this._playing = false;
+      this._started = false;
+      this._target = at;
+      if (playing) this.play();
+      return;
+    }
+    this.track.queueRef.onError(
+      new Error(
+        `HTML5 audio error on track ${this.track.key} (code ${error.code}): ${error.message || 'unknown'}`
+      )
+    );
+  }
+
+  /**
+   * The element's own clock, a few times a second. It runs in the background,
+   * where animation frames stop: progress and a clip's end go by it there.
+   */
+  onElementTime(): void {
+    if (!this.tick()) this.track._elementProgress();
+  }
+
+  onElementLost(): void {
+    this._target = this.currentTime;
+    this._fileDuration = this.audio.duration;
+    this._playing = false;
+    this._started = false;
+    this._dropPendingSeek();
+  }
+
+  // ---- PlaybackEngine ------------------------------------------------------------
 
   play(): void {
     if (this._playing && !this.audio.paused) return;
-    this._attachSrc();
+    const fresh = this._attachSrc();
     if (this.audio.preload !== 'auto') this.audio.preload = 'auto';
     this.audio.playbackRate = this.track.queueRef.playbackRate;
     const target = this.track.clipStart + this._target;
+    if (!this._settled) this._settleFrom = this._target;
     if (!this._started || this._seekPending) {
-      if (target > 0 && Math.abs(this.audio.currentTime - target) > 0.01) {
+      // A new source starts at 0 by itself.
+      if (fresh ? target > 0 : Math.abs(this.audio.currentTime - target) > 0.01) {
         this._seekElement(this._target, false);
       }
     }
     this._started = true;
     this._playing = true;
     this._ended = false;
+    const attempt = ++this._plays;
     const promise = this.audio.play();
     promise?.catch((err: unknown) => {
+      if (attempt !== this._plays || !this._owns) return; // superseded
       if (err instanceof Error && err.name === 'NotAllowedError') {
         // Blocked before a sound was made: as if play() had never been
         // called. The element stops buffering; the position is kept.
+        this._target = this.currentTime;
         this._playing = false;
         this._started = false;
         this._release();
         this.track._playBlocked();
       } else if (err instanceof Error && err.name === 'AbortError') {
         // Browser aborted: the element recovers on the next play().
+      } else if (err instanceof Error && err.name === 'NotSupportedError' && this._file?.url) {
+        // The downloaded copy won't play: its error event brings in the original.
       } else {
         this.track.queueRef.onError(err instanceof Error ? err : new Error(String(err)));
       }
@@ -104,20 +159,30 @@ export class Html5Engine implements PlaybackEngine {
   pause(): void {
     this._target = this.currentTime;
     this._playing = false;
-    this.audio.pause();
+    if (this._owns) this.audio.pause();
   }
 
   seek(clipTime: number): void {
     this._target = clipTime;
+    if (!this._settled) this._settleFrom = clipTime;
     if (this._started) this._seekElement(clipTime, true);
   }
 
   /**
-   * Start the element buffering from where it will play (once: a second
-   * load would throw away what it has buffered). Only when made to prime.
+   * Get the track ready ahead of play. On the shared element, which another
+   * track is using, that's downloading the file. An element of its own starts
+   * buffering from where it will play (once: a second load would throw away
+   * what it has buffered).
    */
   preload(): void {
-    if (!this.prime || this._started || this._primed) return;
+    if (this._started) return;
+    if (this.shared) {
+      this._file ??= new FilePreload(this.track.sourceUrl, (msg) =>
+        this.track.queueRef.onDebug(`[${this.track.key}] ${msg}`)
+      );
+      return;
+    }
+    if (this._primed) return;
     this._primed = true;
     this._attachSrc();
     if (this.audio.preload !== 'auto') this.audio.preload = 'auto';
@@ -125,9 +190,9 @@ export class Html5Engine implements PlaybackEngine {
     else this.audio.load();
   }
 
-  /** Stop buffering ahead (it left the preload window). */
+  /** Let go of what was loaded ahead (it left the preload window). */
   unload(): boolean {
-    if (!this._primed || this._started) return false;
+    if (this._started || !(this._primed || this._file)) return false;
     this._release();
     return true;
   }
@@ -146,11 +211,11 @@ export class Html5Engine implements PlaybackEngine {
   }
 
   setVolume(volume: number): void {
-    this.audio.volume = volume;
+    if (this._owns || !this.shared) this.audio.volume = volume;
   }
 
   setPlaybackRate(rate: number): void {
-    this.audio.playbackRate = rate;
+    if (this._owns) this.audio.playbackRate = rate;
   }
 
   scheduleStart(): boolean {
@@ -174,7 +239,7 @@ export class Html5Engine implements PlaybackEngine {
   }
 
   get fileDuration(): number {
-    return this.audio.duration;
+    return this._owns ? this.audio.duration : this._fileDuration;
   }
 
   get isPlaying(): boolean {
@@ -196,10 +261,15 @@ export class Html5Engine implements PlaybackEngine {
   readonly endTime = null;
   readonly endTimePending = false;
   readonly gaplessExact = true;
-  readonly startupSettled = true;
   readonly buffering = false;
 
+  /** On the shared element, the next file waits until this one has played a little. */
+  get startupSettled(): boolean {
+    return !this.shared || this._settled;
+  }
+
   get buffered(): TimeRange[] {
+    if (!this._owns) return [];
     return toClipRanges(
       fromTimeRanges(this.audio.buffered),
       this.track.clipStart,
@@ -213,6 +283,12 @@ export class Html5Engine implements PlaybackEngine {
 
   /** End a clip once the element reaches clipEnd. */
   tick(): boolean {
+    if (this.shared && !this._settled && this._playing && !this._seekPending) {
+      if (this.currentTime - this._settleFrom >= SETTLE_SECONDS) {
+        this._settled = true;
+        queueMicrotask(() => this.track.queueRef.onPreloadReady(this.track));
+      }
+    }
     const end = this.track.clipEnd;
     if (end === null || !this._playing || this.audio.currentTime < end) return false;
     this.track.queueRef.onDebug(
@@ -236,11 +312,20 @@ export class Html5Engine implements PlaybackEngine {
     this._started = false;
     this._ended = false;
     this._target = 0;
+    this._settled = false;
+    this._dropPendingSeek();
+    if (!this._owns) return;
+    // Not once ended: the next track takes the element over in this same turn.
+    if (!this.audio.ended) this.audio.pause();
+    // The shared element is about to be given another source: a seek now would
+    // start a request. play() seeks if this track plays on it again.
+    if (!this.shared) this.audio.currentTime = this.track.clipStart;
+  }
+
+  private _dropPendingSeek(): void {
     this._seekPending = false;
-    this.audio.pause();
     this._seekAbort.abort();
     this._seekAbort = new AbortController();
-    if (!this._srcDetached) this.audio.currentTime = this.track.clipStart;
   }
 
   private _seekElement(clipTime: number, load: boolean): void {
@@ -266,28 +351,31 @@ export class Html5Engine implements PlaybackEngine {
   }
 
   /**
-   * Stop the element's download without an error event: drop its source
-   * (which aborts the fetch) and put it back unloaded, so the next play()
-   * starts it fresh.
+   * Stop what is loading or loaded, without an error event. The element (if
+   * this track has it) loses its source and isn't given it back here:
+   * Firefox starts a request when src is assigned after load(), even with
+   * preload="none" (a GET per track when a queue is replaced). _attachSrc
+   * gives it back when it is next used.
    */
   private _release(): void {
     this._primed = false;
-    this.audio.pause();
-    this._seekPending = false;
-    this._seekAbort.abort();
-    this._seekAbort = new AbortController();
-    this.audio.preload = 'none';
-    this.audio.removeAttribute('src');
-    this.audio.load();
-    // Not given its src back here: Firefox starts a request when src is
-    // assigned after load(), even with preload="none" (a GET per track when
-    // a queue is replaced). _attachSrc gives it back when it is next used.
-    this._srcDetached = true;
+    this._dropPendingSeek();
+    if (this._owns) this._fileDuration = this.audio.duration;
+    this._slot.clear(this);
+    this._file?.dispose();
+    this._file = null;
   }
 
-  private _attachSrc(): void {
-    if (!this._srcDetached) return;
-    this._srcDetached = false;
-    this.audio.src = this.track.sourceUrl;
+  /** Take the element, with this track's source. Returns whether it was newly given it. */
+  private _attachSrc(): boolean {
+    if (!this._slot.claim(this)) return false;
+    // A download still going would compete with the element's own.
+    if (this._file && !this._file.url) {
+      this._file.dispose();
+      this._file = null;
+    }
+    this.audio.src = this._file?.url ?? this.track.sourceUrl;
+    this.audio.volume = this.track.queueRef.volume;
+    return true;
   }
 }
