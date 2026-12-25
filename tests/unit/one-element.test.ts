@@ -61,8 +61,10 @@ const tap = (run: () => void) => {
 };
 
 /** Files answer when `finish` is called, or fail. */
-let downloads: Record<string, { finish(size?: number): void; fail(): void; signal: AbortSignal }> =
-  {};
+let downloads: Record<
+  string,
+  { finish(length?: number | null, chunks?: Uint8Array[]): void; fail(): void; signal: AbortSignal }
+> = {};
 let now = 0;
 
 beforeEach(() => {
@@ -81,11 +83,18 @@ beforeEach(() => {
         new Promise((resolve, reject) => {
           downloads[url] = {
             signal: signal!,
-            finish: (size = 10) =>
+            finish: (length = 10, chunks = [new Uint8Array(10)]) =>
               resolve({
                 ok: true,
-                headers: new Headers({ 'content-length': String(size) }),
-                blob: () => Promise.resolve(new Blob([url])),
+                headers: new Headers(length === null ? {} : { 'content-length': String(length) }),
+                body: {
+                  getReader: () => {
+                    const left = [...chunks];
+                    return {
+                      read: () => Promise.resolve({ done: left.length === 0, value: left.shift() }),
+                    };
+                  },
+                },
               }),
             fail: () => reject(new TypeError('Load failed')),
           };
@@ -204,6 +213,14 @@ describe('preloading', () => {
   it.each([
     ['fails', () => downloads['b.mp3'].fail()],
     ['is too large to hold', () => downloads['b.mp3'].finish(200 * 1024 * 1024)],
+    [
+      'turns out too large, with no length given',
+      () => {
+        // Only its size is read: no need to allocate it.
+        const chunk = { byteLength: 60 * 1024 * 1024 } as Uint8Array;
+        downloads['b.mp3'].finish(null, [chunk, chunk, chunk]);
+      },
+    ],
   ])('a download that %s is no error: the element plays the file', async (_, settle) => {
     const onError = vi.fn();
     const q = queue({ onError });

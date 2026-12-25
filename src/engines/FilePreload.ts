@@ -26,13 +26,26 @@ export class FilePreload {
   private async _load(source: string): Promise<void> {
     const { signal } = this._abort;
     const res = await fetch(source, { signal, priority: 'low' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    if (Number(res.headers.get('content-length')) > MAX_BYTES) {
+    if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+    // The length up front saves the download; without one, count what arrives.
+    let size = Number(res.headers.get('content-length'));
+    const tooLarge = () => {
+      if (size <= MAX_BYTES) return;
       this._abort.abort();
       throw new Error('too large to hold');
+    };
+    tooLarge();
+    size = 0;
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
+    const reader = res.body.getReader();
+    for (let r = await reader.read(); !r.done; r = await reader.read()) {
+      size += r.value.byteLength;
+      tooLarge();
+      chunks.push(r.value);
     }
-    const blob = await res.blob();
-    if (!signal.aborted) this.url = URL.createObjectURL(blob);
+    if (signal.aborted) return;
+    const type = res.headers.get('content-type') ?? '';
+    this.url = URL.createObjectURL(new Blob(chunks, { type }));
   }
 
   /** Stop the download, or let go of the file. */
