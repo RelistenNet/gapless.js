@@ -9,6 +9,7 @@ import {
   updateMediaSessionPlaybackState,
   updateMediaSessionPositionState,
 } from './utils/mediaSession';
+import { AudioSlot } from './engines/AudioSlot';
 import { Track, normalizeClip } from './Track';
 import { prewarmDecoders } from './streaming/decoders';
 import type { TrackQueueRef } from './Track';
@@ -122,6 +123,8 @@ export class Queue implements TrackQueueRef {
   private readonly _streamingOptions: NonNullable<GaplessOptions['streaming']>;
 
   readonly playbackMethod: PlaybackMethod;
+  /** The one element HTML5_ONLY plays on (see AudioSlot). */
+  readonly audioSlot = new AudioSlot();
 
   private _volume: number;
   private _repeat: RepeatMode;
@@ -1195,7 +1198,9 @@ export class Queue implements TrackQueueRef {
     // the start the listener is waiting for. This lives here (not in the
     // queue machine) because preloadAhead runs from many transitions, and
     // the gate's data source is the track, not the machine.
-    if (cur.isPlaying && !cur.startupSettled) {
+    // On an HTML5_ONLY element that goes for a paused one too: whole files
+    // download ahead, so not before the listener has started any.
+    if (!cur.startupSettled && (cur.isPlaying || this.playbackMethod === 'HTML5_ONLY')) {
       this.onDebug(`_preloadAhead(${cur.key}): deferring all — current track still starting`);
       return;
     }
@@ -1225,7 +1230,7 @@ export class Queue implements TrackQueueRef {
       }
       // On an <audio> element: it can't be made ready to start on the
       // clock, so it doesn't hold up the tracks after it. A fallen-back one
-      // starts buffering (once); in HTML5_ONLY this does nothing.
+      // starts buffering (once); in HTML5_ONLY its file downloads.
       if (t.playbackType === 'HTML5') {
         t.preload();
         continue;

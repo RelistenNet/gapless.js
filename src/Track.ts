@@ -17,6 +17,7 @@ import type { PlaybackEngine } from './engines/engine';
 import { StreamingEngine } from './engines/StreamingEngine';
 import type { StreamingEngineOptions } from './engines/StreamingEngine';
 import { Html5Engine } from './engines/Html5Engine';
+import type { AudioSlot } from './engines/AudioSlot';
 import { StreamingUnsupportedError } from './streaming/source';
 import type {
   TrackInfo,
@@ -35,6 +36,8 @@ export interface TrackQueueRef {
   onPlayBlocked(): void;
   onDebug(msg: string): void;
   readonly volume: number;
+  /** The element HTML5_ONLY tracks take turns on. */
+  readonly audioSlot?: AudioSlot;
   readonly playbackMethod: PlaybackMethod;
   readonly playbackRate: number;
   /** Key of the queue's current track (for debug messages). */
@@ -57,6 +60,9 @@ const GAPLESS_SCHEDULE_LOOKAHEAD = 5;
 
 /** Seconds into a track before the tracks after the next one may preload. */
 const PRELOAD_DELAY = 15;
+
+/** No animation frame for this long: they've stopped, or are too slow to go by. */
+const FRAMES_STOPPED_MS = 200;
 
 let _autoKey = 0;
 
@@ -115,6 +121,8 @@ export class Track {
   private _fade: GainNode | null = null;
 
   private _raf: number | null = null;
+  /** When progress was last reported while playing (performance.now()). */
+  private _steppedAt = -Infinity;
   private _notifiedLookahead = false;
   private _notifiedPreload = false;
 
@@ -146,7 +154,7 @@ export class Track {
     this.queueRef = opts.queue;
     this._engine =
       opts.queue.playbackMethod === 'HTML5_ONLY'
-        ? new Html5Engine(this, opts.queue.volume)
+        ? new Html5Engine(this, opts.queue.audioSlot)
         : new StreamingEngine(this, opts.streaming ?? {});
   }
 
@@ -354,7 +362,7 @@ export class Track {
     old.destroy();
     this._stopLoop();
     this._resetFade();
-    this._engine = new Html5Engine(this, this.queueRef.volume, true);
+    this._engine = new Html5Engine(this);
     this._fellBack = true;
     const q = this.queueRef;
     if (wasBuffering) q.onBuffering?.(this, false);
@@ -528,41 +536,52 @@ export class Track {
   }
 
   // --------------------------------------------------------------------------
-  // Progress loop (requestAnimationFrame)
+  // Progress loop (requestAnimationFrame, or the element's clock without it)
   // --------------------------------------------------------------------------
 
   startProgressLoop(): void {
     if (this._raf !== null || typeof requestAnimationFrame === 'undefined') return;
     const loop = () => {
-      if (!this._engine.isPlaying) {
-        this._raf = null;
-        return;
-      }
-      this.queueRef.onProgress(this, this.toInfo());
-      if (this._engine.tick()) {
-        this._raf = null;
-        return;
-      }
-      // Ask for the next transition this many wall-clock seconds before the
-      // end, and a crossfade's length earlier still. `remaining` is in track
-      // time, which passes at the playback rate.
-      const remaining = this.duration - this.currentTime;
-      const lead =
-        (GAPLESS_SCHEDULE_LOOKAHEAD + (this.queueRef.crossfadeAfter?.(this) ?? 0)) *
-        this.queueRef.playbackRate;
-      if (!this._notifiedLookahead && !isNaN(remaining) && remaining <= lead) {
-        this._notifiedLookahead = true;
-        queueMicrotask(() => this.queueRef.onTrackBufferReady(this));
-      }
-      const dur = this.duration;
-      const threshold = isNaN(dur) ? PRELOAD_DELAY : Math.min(dur * 0.2, PRELOAD_DELAY);
-      if (!this._notifiedPreload && this.currentTime >= threshold) {
-        this._notifiedPreload = true;
-        queueMicrotask(() => this.queueRef.onPreloadReady(this));
-      }
-      this._raf = requestAnimationFrame(loop);
+      // Null only once it's over: a play() from a progress callback starts no second loop.
+      this._raf = this._engine.isPlaying && this._step() ? requestAnimationFrame(loop) : null;
     };
     this._raf = requestAnimationFrame(loop);
+  }
+
+  /**
+   * An <audio> element's time moved. Animation frames do the reporting while
+   * the page shows; in the background (a locked phone) they stop, and this
+   * is all that runs.
+   * @internal
+   */
+  _elementProgress(): void {
+    if (!this._engine.isPlaying || performance.now() - this._steppedAt < FRAMES_STOPPED_MS) return;
+    if (!this._step()) this._stopLoop();
+  }
+
+  /** Report progress and ask for what's due. False if that ended the track. */
+  private _step(): boolean {
+    this._steppedAt = performance.now();
+    this.queueRef.onProgress(this, this.toInfo());
+    if (this._engine.tick()) return false;
+    // Ask for the next transition this many wall-clock seconds before the
+    // end, and a crossfade's length earlier still. `remaining` is in track
+    // time, which passes at the playback rate.
+    const remaining = this.duration - this.currentTime;
+    const lead =
+      (GAPLESS_SCHEDULE_LOOKAHEAD + (this.queueRef.crossfadeAfter?.(this) ?? 0)) *
+      this.queueRef.playbackRate;
+    if (!this._notifiedLookahead && !isNaN(remaining) && remaining <= lead) {
+      this._notifiedLookahead = true;
+      queueMicrotask(() => this.queueRef.onTrackBufferReady(this));
+    }
+    const dur = this.duration;
+    const threshold = isNaN(dur) ? PRELOAD_DELAY : Math.min(dur * 0.2, PRELOAD_DELAY);
+    if (!this._notifiedPreload && this.currentTime >= threshold) {
+      this._notifiedPreload = true;
+      queueMicrotask(() => this.queueRef.onPreloadReady(this));
+    }
+    return true;
   }
 
   private _stopLoop(): void {

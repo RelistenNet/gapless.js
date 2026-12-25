@@ -158,6 +158,7 @@ describe('Track duration', () => {
   it('on HTML5_ONLY, is the element duration (the clock currentTime reads)', () => {
     const t = new Track({ trackUrl: 'test.mp3', queue: html5Queue() });
     expect(isNaN(t.duration)).toBe(true);
+    t.play();
     const audio = t.audio as unknown as MockAudioElement;
     audio.simulateLoadedMetadata(300.5);
     expect(t.duration).toBeCloseTo(300.5, 5);
